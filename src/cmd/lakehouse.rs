@@ -8,6 +8,7 @@ use crate::cli::{
     BackupAction, GovernAction, SavedQueryAction, ScanArgs, SqlAction, TableAction, TableRef,
     TagsAction, WarehouseAction,
 };
+use crate::cmd::govern_classification;
 use crate::cmd::{merge_body, object_body, read_text_arg, seg, Runtime};
 use crate::output::{self, OutputFormat};
 use crate::sql::scan_limit::ScanLimit;
@@ -596,7 +597,17 @@ pub async fn govern(rt: &Runtime, action: &GovernAction) -> Result<()> {
         async move { rt.call(SVC, method, &url, body, None).await }
     };
     match action {
-        GovernAction::GetPolicy { table } => rt.get(SVC, POLICY, &table_query(table)).await,
+        GovernAction::GetPolicy { table } => {
+            rt.get(SVC, POLICY, &table_query(table)).await?;
+            classification_hint(
+                rt,
+                &format!(
+                    "The table's classification (which access tiers may be vended it): {}",
+                    govern_classification::show_command(table)
+                ),
+            );
+            Ok(())
+        }
         GovernAction::SetPolicy { body } => call(Method::PUT, POLICY, body).await,
         GovernAction::DeletePolicy { body } => call(Method::DELETE, POLICY, body).await,
         GovernAction::PreviewPolicy { body } => {
@@ -631,10 +642,22 @@ pub async fn govern(rt: &Runtime, action: &GovernAction) -> Result<()> {
         }
         GovernAction::GovernedTables { warehouse } => {
             let url = path("/lakehouse/governance/governed-tables", &[warehouse]);
-            rt.get(SVC, &url, &[]).await
+            rt.get(SVC, &url, &[]).await?;
+            classification_hint(rt, &govern_classification::warehouse_hint(warehouse));
+            Ok(())
         }
         GovernAction::ModelAccess(args) => super::model_access::run(rt, args).await,
         GovernAction::Scan(args) => super::govern_scan::run(rt, args).await,
+        GovernAction::Engines(args) => super::govern_engines::run(rt, args).await,
+        GovernAction::Classification(args) => govern_classification::run(rt, args).await,
+    }
+}
+
+/// A policy says who may read a table; its classification says which access
+/// tiers may be vended it, so point there after policy views.
+fn classification_hint(rt: &Runtime, hint: &str) {
+    if rt.format == OutputFormat::Table && !rt.quiet {
+        output::info(hint);
     }
 }
 
@@ -815,7 +838,7 @@ pub(crate) fn column_tags_path(
 }
 
 /// `KEY=VALUE` flags → a tag object.
-fn parse_tags(pairs: &[String]) -> Result<Map<String, Value>> {
+pub(crate) fn parse_tags(pairs: &[String]) -> Result<Map<String, Value>> {
     pairs
         .iter()
         .map(|pair| {

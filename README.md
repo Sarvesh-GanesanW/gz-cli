@@ -2568,6 +2568,34 @@ are never printed. `--apply` tags medium and high confidence columns
 `pii=<kind>`, keeping their other tags and any `pii` tag someone already
 set; tagging needs the admin tier.
 
+## Block query engines (`gz govern engines`)
+
+```sh
+gz govern engines list                                   # engines with a rule
+gz govern engines block ApacheIceberg --reason "audit"   # asks first (--yes to skip)
+gz govern engines allow ApacheIceberg                    # an explicit allow rule
+gz govern engines remove ApacheIceberg                   # drop the rule; asks first
+```
+
+The engine registry is a deny list for clients of the lakehouse's Iceberg
+REST catalog: an engine with no rule is allowed, and one rule covers every
+warehouse of the site. The name is the client's User-Agent before the slash,
+compared exactly, case included. Site admins only.
+
+## Classify a table (`gz govern classification`)
+
+```sh
+gz govern classification show --warehouse Main --database sales --table customers
+gz govern classification set --warehouse Main --database sales --table customers restricted
+gz govern classification set ... confidential --tag owner=finance   # tags saved with it
+gz govern classification clear --warehouse Main --database sales --table customers   # asks first
+```
+
+Levels are `public`, `internal`, `confidential` and `restricted`. The catalog
+vends a classified table's credentials only to access tiers cleared for its
+level; an unclassified table goes to every tier. Needs All on the table's
+database. `gz govern get-policy` and `gz govern governed-tables` point here.
+
 ## TUI
 
 `gz tui` opens a full-screen console mirroring the app: Chat, Lakehouse,

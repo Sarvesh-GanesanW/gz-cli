@@ -39,6 +39,8 @@ pub mod devloop;
 pub mod explain;
 pub mod flow_run;
 pub mod flows;
+pub mod govern_classification;
+pub mod govern_engines;
 pub mod govern_scan;
 pub mod impact;
 pub mod job_fix;

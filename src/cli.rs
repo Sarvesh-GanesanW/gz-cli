@@ -2002,6 +2002,8 @@ pub enum GovernAction {
     },
     ModelAccess(crate::cmd::model_access::ModelAccessArgs),
     Scan(crate::cmd::govern_scan::ScanArgs),
+    Engines(crate::cmd::govern_engines::EnginesArgs),
+    Classification(crate::cmd::govern_classification::ClassificationArgs),
 }
 
 // ---------- tags ----------
