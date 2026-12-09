@@ -303,7 +303,7 @@ mod tests {
             "snapshot",
             // A lineage asset: the lineage API looks assets up by id only.
             "asset",
-            // A git registry row (`gz admin git-repos remove`): it has no name.
+            // A git registry row (`gz admin git-repos remove`): removed by the id that `gz admin git-repos list` shows; its name is only a display label.
             "registry_id",
         ];
         let tree = command_tree();
