@@ -764,8 +764,14 @@ fn path_of(url: &str) -> &str {
 /// and Site Manager reads the site list and the client's bill from the
 /// central databases only for the admin site (site-manager
 /// middlewares/client_db.py). The web makes these calls from
-/// pages/Utils/notificationUtils.js, adminUtils.js `getAdminSites` and
-/// billingUtils.js.
+/// pages/Utils/notificationUtils.js, adminUtils.js `getAdminSites`,
+/// `addSite`, `deleteSite` and billingUtils.js. Site Manager's migration
+/// routes answer the admin console only (migrations_controller.py
+/// `is_admin_site`). The console's Git Repositories page reads the whole
+/// registry and removes approvals by ID (adminUtils.js
+/// `getGitRepositoryRegistry`, `disableGitRepository`); a tenant page reads
+/// its own site's approvals (`GET /admin/git-repositories`,
+/// `/registry/{provider}`), so those stay on the tenant site.
 fn is_admin_console_call(service: &str, path: &str) -> bool {
     let path = path.split('?').next().unwrap_or(path);
     let under = |root: &str| {
@@ -774,8 +780,22 @@ fn is_admin_console_call(service: &str, path: &str) -> bool {
     };
     match service {
         NOTIFICATIONS => true,
-        "admin" => under("/admin/site") || under("/admin/client"),
+        "admin" => {
+            under("/admin/site")
+                || under("/admin/client")
+                || under("/admin/migrations")
+                || is_git_registry_admin_call(path)
+        }
         _ => false,
+    }
+}
+
+/// The whole git registry, or one approval by its numeric registry ID.
+fn is_git_registry_admin_call(path: &str) -> bool {
+    match path.strip_prefix("/admin/git-repositories/") {
+        Some("registry") => true,
+        Some(rest) => !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit()),
+        None => false,
     }
 }
 
@@ -1005,12 +1025,19 @@ mod tests {
             ("admin", "/admin/client"),
             ("admin", "/admin/client/bill"),
             ("admin", "/admin/site?x=1"),
+            ("admin", "/admin/migrations/status"),
+            ("admin", "/admin/git-repositories/registry"),
+            ("admin", "/admin/git-repositories/42"),
         ] {
             assert!(is_admin_console_call(service, path), "{service} {path}");
         }
         for (service, path) in [
             ("admin", "/admin/siteSetting/theme"),
             ("admin", "/admin/git-repositories"),
+            ("admin", "/admin/git-repositories/registry/github"),
+            ("admin", "/admin/git-repositories/"),
+            ("admin", "/admin/sitesetting"),
+            ("admin", "/admin/migrationsx"),
             ("chat", "/admin/chat-budgets/acme/user"),
             (ADMIN_QUERIES, "/listUsers"),
         ] {

@@ -1,11 +1,15 @@
-use anyhow::{Context, Result};
+use anyhow::Result;
 use reqwest::Method;
 use serde_json::json;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use crate::cli::{DataAction, FsAction, SitesAction};
 use crate::cmd::{read_data_arg, seg, Runtime};
-use crate::output::{self, OutputFormat};
+
+mod files;
+mod transfer;
+
+pub use transfer::TRANSFER_HELP;
 
 pub async fn fs(rt: &Runtime, action: &FsAction) -> Result<()> {
     match action {
@@ -30,29 +34,16 @@ pub async fn fs(rt: &Runtime, action: &FsAction) -> Result<()> {
         }
         FsAction::Get {
             connection,
-            path,
+            paths,
             out,
-        } => download(rt, connection, path, out.as_deref()).await,
+        } => files::download(rt, connection, paths, out.as_deref()).await,
         FsAction::Put {
             connection,
             dir,
-            file,
-        } => {
-            // The file manager stores the upload at `<filePath>/<file name>`.
-            let meta = json!({"ConnectionName": connection, "filePath": dir.trim_matches('/')});
-            let value = rt
-                .http
-                .upload_file(
-                    "files",
-                    "/api/storage/uploadFile",
-                    &meta,
-                    Path::new(file),
-                    "file",
-                    Some("data"),
-                )
-                .await?;
-            rt.show(value).await
-        }
+            files,
+        } => files::upload(rt, connection, dir, files).await,
+        FsAction::Cp { transfer } => transfer::run(rt, transfer::Kind::Copy, transfer).await,
+        FsAction::Mv { transfer } => transfer::run(rt, transfer::Kind::Move, transfer).await,
         FsAction::Mkdir { connection, path } => {
             let body = json!({"ConnectionName": connection, "folderNameWithPrefix": path});
             rt.send("data", Method::POST, "/storage/createFolder", body)
@@ -94,29 +85,21 @@ pub async fn fs(rt: &Runtime, action: &FsAction) -> Result<()> {
     }
 }
 
-async fn download(rt: &Runtime, connection: &str, key: &str, out: Option<&str>) -> Result<()> {
-    let dest = match out {
-        Some(explicit) => PathBuf::from(explicit),
-        None => Path::new(key)
-            .file_name()
-            .map(PathBuf::from)
-            .context("--path has no file name; pass --out")?,
-    };
-    let body = json!({"ConnectionName": connection, "fileNameWithPrefix": key});
-    let bytes = rt
-        .http
-        .download("files", "/api/storage/getFile", Some(body), &dest)
-        .await?;
-    if rt.format == OutputFormat::Table {
-        output::success(&format!(
-            "saved {} ({})",
-            dest.display(),
-            human_bytes(bytes)
-        ));
-        return Ok(());
+/// What to do after a storage route's 403: the file manager refuses a
+/// connection the caller cannot see in their connection list
+/// (groundzero-file-manager-api utils/storage_access.py).
+const STORAGE_FORBIDDEN_HINT: &str = "you may not use that storage connection; `gz fs connections` lists the ones you can, and its owner or an admin can give you access";
+
+fn is_forbidden(error_text: &str) -> bool {
+    error_text.contains("HTTP 403")
+}
+
+/// A storage route's error, with [`STORAGE_FORBIDDEN_HINT`] on a 403.
+fn explain_storage_forbidden(err: anyhow::Error) -> anyhow::Error {
+    if is_forbidden(&format!("{err:#}")) {
+        return err.context(STORAGE_FORBIDDEN_HINT);
     }
-    rt.show(json!({"path": dest.display().to_string(), "bytes": bytes}))
-        .await
+    err
 }
 
 pub(crate) fn human_bytes(bytes: u64) -> String {

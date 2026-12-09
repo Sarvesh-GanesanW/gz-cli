@@ -58,6 +58,10 @@ impl PoolConfig {
     }
 
     fn endpoint(&self) -> String {
+        #[cfg(test)]
+        if let Some(stub) = test_endpoint::get() {
+            return stub;
+        }
         format!("https://cognito-idp.{}.amazonaws.com/", self.region())
     }
 }
@@ -68,6 +72,8 @@ pub struct Tokens {
     pub id_token: String,
     /// Absent on refresh: Cognito keeps the original refresh token valid.
     pub refresh_token: Option<String>,
+    /// Only for Cognito's own user calls (ChangePassword); gz never stores it.
+    pub access_token: Option<String>,
     pub expires_in: i64,
 }
 
@@ -137,6 +143,9 @@ fn cognito_error(value: &Value) -> String {
         "ExpiredCodeException" => "MFA code expired; use the next one".to_string(),
         "TooManyRequestsException" | "LimitExceededException" => {
             "too many attempts; wait a minute and try again".to_string()
+        }
+        "PasswordHistoryPolicyViolationException" => {
+            "the new password was used before; choose one you have not used".to_string()
         }
         "PasswordResetRequiredException" => {
             "password reset required; reset it in the web app first".to_string()
@@ -339,6 +348,64 @@ pub async fn refresh(
     parse_tokens(&reply["AuthenticationResult"])
 }
 
+/// Changes the signed-in user's password. Cognito takes the access token
+/// of a session signed in with the current password; the tokens of that
+/// session stay valid afterwards.
+pub async fn change_password(
+    http: &reqwest::Client,
+    pool: &PoolConfig,
+    access_token: &str,
+    previous: &str,
+    proposed: &str,
+) -> Result<()> {
+    call(
+        http,
+        pool,
+        "ChangePassword",
+        json!({
+            "AccessToken": access_token,
+            "PreviousPassword": previous,
+            "ProposedPassword": proposed,
+        }),
+    )
+    .await
+    .map(|_| ())
+}
+
+/// Why `password` breaks the user pool's policy ([`PASSWORD_POLICY`]), or
+/// `None`. The same rule as the web's password fields
+/// (usersAndGroups/passwordRule.js): a symbol is anything but an ASCII
+/// letter or digit.
+pub fn password_policy_problem(password: &str) -> Option<String> {
+    const MIN_CHARACTERS: usize = 12;
+    let has = |test: fn(&char) -> bool| password.chars().any(|c| test(&c));
+    let missing: Vec<&str> = [
+        (has(char::is_ascii_uppercase), "an upper-case letter"),
+        (has(char::is_ascii_lowercase), "a lower-case letter"),
+        (has(char::is_ascii_digit), "a number"),
+        (has(|c| !c.is_ascii_alphanumeric()), "a symbol"),
+    ]
+    .into_iter()
+    .filter(|(present, _)| !present)
+    .map(|(_, what)| what)
+    .collect();
+    let too_short = password.chars().count() < MIN_CHARACTERS;
+    if !too_short && missing.is_empty() {
+        return None;
+    }
+    let mut problems = Vec::new();
+    if too_short {
+        problems.push(format!("is shorter than {MIN_CHARACTERS} characters"));
+    }
+    if !missing.is_empty() {
+        problems.push(format!("lacks {}", missing.join(", ")));
+    }
+    Some(format!(
+        "the new password {}. {PASSWORD_POLICY}",
+        problems.join(" and ")
+    ))
+}
+
 /// Invalidates the refresh token and every ID token issued from it.
 pub async fn revoke(http: &reqwest::Client, pool: &PoolConfig, refresh_token: &str) -> Result<()> {
     call(
@@ -359,6 +426,7 @@ fn parse_tokens(result: &Value) -> Result<Tokens> {
     Ok(Tokens {
         id_token,
         refresh_token: result["RefreshToken"].as_str().map(str::to_string),
+        access_token: result["AccessToken"].as_str().map(str::to_string),
         expires_in: result["ExpiresIn"].as_i64().unwrap_or(3600),
     })
 }
@@ -510,9 +578,44 @@ fn civil_from_days(days: i64) -> (i64, i64, i64) {
     (year, month, day)
 }
 
+/// Points Cognito calls on this thread at a stub server, for tests.
+#[cfg(test)]
+pub(crate) mod test_endpoint {
+    use std::cell::RefCell;
+
+    thread_local! {
+        static STUB: RefCell<Option<String>> = const { RefCell::new(None) };
+    }
+
+    pub(crate) fn set(url: Option<String>) {
+        STUB.with(|stub| *stub.borrow_mut() = url);
+    }
+
+    pub(super) fn get() -> Option<String> {
+        STUB.with(|stub| stub.borrow().clone())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_password_policy_names_what_is_missing() {
+        assert_eq!(password_policy_problem("Str0ng-Passw0rd"), None);
+        assert_eq!(password_policy_problem("Str0ng Passw0rd"), None);
+        let short = password_policy_problem("Sh0rt-pw").unwrap();
+        assert!(
+            short.starts_with("the new password is shorter than 12 characters."),
+            "{short}"
+        );
+        let plain = password_policy_problem("alllowercaseletters").unwrap();
+        assert!(
+            plain.starts_with("the new password lacks an upper-case letter, a number, a symbol."),
+            "{plain}"
+        );
+        assert!(plain.contains("at least 12 characters"), "{plain}");
+    }
 
     #[test]
     fn a_replaced_app_client_asks_to_sign_in_again() {

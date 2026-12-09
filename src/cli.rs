@@ -1294,6 +1294,23 @@ pub enum AuthAction {
         )]
         mfa_code: Option<String>,
     },
+    #[command(
+        about = "Change your own password (you stay signed in)",
+        long_about = "Change your own password. gz checks your current password with a fresh sign-in (and your authenticator code, if MFA is on), then asks Cognito to change it. You stay signed in with the new session's tokens.\n\nThe new password needs at least 12 characters, with an upper-case letter, a lower-case letter, a number and a symbol. Passwords are read from a hidden prompt, or from stdin with --password-stdin; never from the command line."
+    )]
+    Password {
+        #[arg(
+            long,
+            help = "Read the passwords from stdin: the current one, then the new one twice, one per line"
+        )]
+        password_stdin: bool,
+        #[arg(
+            long,
+            value_name = "CODE",
+            help = "Authenticator code, if your account uses MFA (prompted if needed)"
+        )]
+        mfa_code: Option<String>,
+    },
     #[command(about = "Show sign-in status (token redacted)")]
     Status,
     #[command(about = "Sign out: revoke the session and clear it locally")]
@@ -2350,23 +2367,53 @@ pub enum FsAction {
         #[arg(long)]
         connection: String,
     },
-    #[command(about = "Download a file")]
+    #[command(
+        about = "Download one file, or several as one zip",
+        long_about = "Download one file, or several as one zip.\n\nOne --path saves that file (to --out, or its own name here). Several --path flags download a zip, as the web's Download on several files does (to --out, or <connection>.zip here). The zip names each file by its file name only, so two files with the same name in different folders cannot go in one zip; gz refuses those up front."
+    )]
     Get {
         #[arg(long)]
         connection: String,
-        #[arg(long, help = "File key, e.g. raw/2024/orders.csv")]
-        path: String,
-        #[arg(long, help = "Local destination (defaults to the file name)")]
+        #[arg(
+            long = "path",
+            required = true,
+            value_name = "KEY",
+            help = "File key, e.g. raw/2024/orders.csv; repeat for several files"
+        )]
+        paths: Vec<String>,
+        #[arg(
+            long,
+            help = "Local destination (default: the file name, or <connection>.zip for several)"
+        )]
         out: Option<String>,
     },
-    #[command(about = "Upload a file into a folder (keeps the local file name)")]
+    #[command(
+        about = "Upload files into a folder (keeps the local file names)",
+        long_about = "Upload files into a folder of a storage connection; each keeps its local file name, so the key is <dir>/<file name>. Each file is sent on its own and reported on its own, so one refused file does not hide what happened to the others. A file already at that key is replaced, as in the web app."
+    )]
     Put {
         #[arg(long)]
         connection: String,
         #[arg(long, default_value = "", help = "Destination folder, e.g. raw/2024")]
         dir: String,
-        #[arg(help = "Local file to upload")]
-        file: String,
+        #[arg(required = true, help = "Local files to upload")]
+        files: Vec<String>,
+    },
+    #[command(
+        about = "Copy files within a storage connection or to another one",
+        long_about = crate::cmd::datafs::TRANSFER_HELP
+    )]
+    Cp {
+        #[command(flatten)]
+        transfer: FsTransferArgs,
+    },
+    #[command(
+        about = "Move files within a storage connection or to another one",
+        long_about = crate::cmd::datafs::TRANSFER_HELP
+    )]
+    Mv {
+        #[command(flatten)]
+        transfer: FsTransferArgs,
     },
     #[command(about = "Create a folder")]
     Mkdir {
@@ -2400,6 +2447,68 @@ pub enum FsAction {
         #[arg(long, help = "Tag for the new image")]
         tag: String,
     },
+}
+
+/// What a copy or move does with a file already at its target (the file
+/// manager's `overwrite`, fileTransfers.py `Overwrite`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
+pub enum FsOverwrite {
+    /// Report the file as failed and leave the target alone.
+    Fail,
+    /// Leave the target alone and report the file as skipped.
+    Skip,
+    /// Replace the target.
+    Replace,
+}
+
+impl FsOverwrite {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            FsOverwrite::Fail => "fail",
+            FsOverwrite::Skip => "skip",
+            FsOverwrite::Replace => "replace",
+        }
+    }
+}
+
+#[derive(Args, Debug)]
+#[command(group(clap::ArgGroup::new("target").required(true).args(["to", "to_dir"])))]
+pub struct FsTransferArgs {
+    #[arg(long, help = "Connection the files are in")]
+    pub connection: String,
+    #[arg(
+        long,
+        value_name = "CONNECTION",
+        help = "Connection to write to (default: the same one)"
+    )]
+    pub to_connection: Option<String>,
+    #[arg(
+        long,
+        value_name = "KEY",
+        help = "New key for a single file, e.g. archive/orders-2024.csv"
+    )]
+    pub to: Option<String>,
+    #[arg(
+        long,
+        value_name = "DIR",
+        help = "Folder to put the files in, keeping their names; \"\" for the top level"
+    )]
+    pub to_dir: Option<String>,
+    #[arg(
+        long,
+        value_enum,
+        default_value = "fail",
+        help = "When a file is already at the target"
+    )]
+    pub overwrite: FsOverwrite,
+    #[arg(
+        required = true,
+        value_name = "KEY",
+        help = "File keys to copy or move"
+    )]
+    pub keys: Vec<String>,
+    #[command(flatten)]
+    pub confirm: Confirm,
 }
 
 // ---------- data ----------
@@ -4914,8 +5023,27 @@ pub enum AdminAction {
         #[command(subcommand)]
         action: AdminBudgetsAction,
     },
-    #[command(about = "List sites")]
-    Sites,
+    #[command(
+        about = "Sites: list, add, disable",
+        long_about = "Sites of this environment, as the admin console's Sites page shows them. With no subcommand, lists them."
+    )]
+    Sites {
+        #[command(subcommand)]
+        action: Option<AdminSitesAction>,
+    },
+    #[command(
+        about = "Approved git repositories that dataset editors may use",
+        long_about = "The approved git repository registry from the admin console's Git Repositories page. A repository approved for a site shows in that site's dataset editors. Admin group only."
+    )]
+    GitRepos {
+        #[command(subcommand)]
+        action: AdminGitReposAction,
+    },
+    #[command(about = "Site database migrations (read-only)")]
+    Migrations {
+        #[command(subcommand)]
+        action: AdminMigrationsAction,
+    },
     #[command(about = "Verified sender emails for notifications")]
     Emails {
         #[command(subcommand)]
@@ -4962,6 +5090,40 @@ pub enum AdminUsersAction {
     },
     #[command(about = "Let a disabled user sign in again")]
     Enable { username: String },
+    #[command(
+        about = "Set a user's password (permanent)",
+        long_about = "Set another user's password, as the web's Change password row action does. The password is permanent: the user signs in with it and is not asked to change it (the admin API sets every password permanent; it has no temporary option).\n\nThe password needs at least 12 characters, with an upper-case letter, a lower-case letter, a number and a symbol. It is read from a hidden prompt (typed twice), or from the first line of stdin with --password-stdin; never from the command line."
+    )]
+    SetPassword {
+        username: String,
+        #[arg(long, help = "Read the new password from the first line of stdin")]
+        password_stdin: bool,
+        #[command(flatten)]
+        confirm: Confirm,
+    },
+    #[command(
+        about = "Import users from a CSV file",
+        long_about = "Import users in bulk from a CSV file, as the web's Import users does: a Cognito user import job.\n\nThe file is Cognito's user import CSV: a header row with the user pool's attribute columns (the pool's CSV header, from the Cognito console's Import users page), including cognito:username, then one user per line. At most 100 MB, as in the web app.\n\nThe import runs in the background. gz prints its job ID; follow it with `gz admin users import-status <JOB_ID>`, or pass --wait here."
+    )]
+    Import {
+        #[arg(help = "CSV file of users")]
+        file: String,
+        #[arg(
+            long,
+            help = "Wait for the import to finish, checking every 10 seconds"
+        )]
+        wait: bool,
+    },
+    #[command(about = "Status of a user import job")]
+    ImportStatus {
+        #[arg(help = "Job ID printed by `gz admin users import`")]
+        job_id: String,
+        #[arg(
+            long,
+            help = "Wait for the import to finish, checking every 10 seconds"
+        )]
+        wait: bool,
+    },
     #[command(about = "Groups a user belongs to")]
     Groups { username: String },
     #[command(about = "Add a user to a group")]
@@ -5003,10 +5165,144 @@ pub enum AdminGroupsAction {
         #[command(flatten)]
         confirm: Confirm,
     },
+    #[command(
+        about = "Add several users to a group",
+        long_about = "Add several users to a group in one request, as the web's Add users to group does. Name the users as arguments, in a file (one per line), or both. The server adds them one by one and stops at the first it cannot add, so users before that one are already in the group."
+    )]
+    AddMembers {
+        group: String,
+        #[arg(help = "Usernames to add")]
+        users: Vec<String>,
+        #[arg(
+            long,
+            value_name = "FILE",
+            help = "Read usernames from a file, one per line (- for stdin)"
+        )]
+        from_file: Option<String>,
+    },
+    #[command(
+        about = "Remove several users from a group",
+        long_about = "Remove several users from a group in one request. Name the users as arguments, in a file (one per line), or both. The server removes them one by one and stops at the first it cannot remove, so users before that one are already out of the group."
+    )]
+    RemoveMembers {
+        group: String,
+        #[arg(help = "Usernames to remove")]
+        users: Vec<String>,
+        #[arg(
+            long,
+            value_name = "FILE",
+            help = "Read usernames from a file, one per line (- for stdin)"
+        )]
+        from_file: Option<String>,
+        #[command(flatten)]
+        confirm: Confirm,
+    },
     #[command(about = "Built-in system groups")]
     System,
     #[command(about = "Groups used for workspace sharing")]
     Workspace,
+}
+
+#[derive(Subcommand, Debug)]
+pub enum AdminSitesAction {
+    #[command(about = "List sites (also what `gz admin sites` alone does)")]
+    List,
+    #[command(
+        about = "Add a site",
+        long_about = "Add a site, as the admin console's Add site does. The server sets the site up in full: its database and migrations, a user group named after it, its scheduler group, log group, Kubernetes namespace, connection encryption key and web address. That can take a while.\n\nThe name becomes part of the site's web address, database, namespace and group, so gz takes lower-case letters and digits only, starting with a letter, at most 45 characters."
+    )]
+    Add {
+        #[arg(help = "Site name, e.g. finance")]
+        name: String,
+    },
+    #[command(
+        about = "Disable a site",
+        long_about = "Disable a site, as the admin console's Delete site does: its web address is removed, its scheduler group is deleted with every schedule in it, and it shows as inactive. Its database is kept, but neither gz nor the web can enable the site again."
+    )]
+    Disable {
+        #[arg(help = "Site name")]
+        name: String,
+        #[command(flatten)]
+        confirm: Confirm,
+    },
+}
+
+/// The git providers the registry accepts (site manager GIT_REPOSITORY_SCHEMA).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
+pub enum GitProvider {
+    Github,
+    Gitlab,
+    Bitbucket,
+    AzureDevops,
+    Codecommit,
+}
+
+impl GitProvider {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            GitProvider::Github => "github",
+            GitProvider::Gitlab => "gitlab",
+            GitProvider::Bitbucket => "bitbucket",
+            GitProvider::AzureDevops => "azure-devops",
+            GitProvider::Codecommit => "codecommit",
+        }
+    }
+}
+
+#[derive(Subcommand, Debug)]
+pub enum AdminGitReposAction {
+    #[command(about = "List the registry: every approval, active or removed")]
+    List {
+        #[arg(long, help = "Only this site's repositories")]
+        site: Option<String>,
+        #[arg(long, value_enum, help = "Only this provider's repositories")]
+        provider: Option<GitProvider>,
+        #[arg(long, help = "Only active approvals (hide removed ones)")]
+        active: bool,
+    },
+    #[command(
+        about = "Approve a repository for a site",
+        long_about = "Approve a repository for a site's dataset editors. Approving one that was removed before makes it active again and updates its name."
+    )]
+    Add {
+        #[arg(long, help = "Site the repository is approved for")]
+        site: String,
+        #[arg(long, value_enum)]
+        provider: GitProvider,
+        #[arg(
+            long,
+            value_name = "ID",
+            help = "The repository's ID at the provider, as its API reports it"
+        )]
+        repository_id: String,
+        #[arg(long, value_name = "NAME", help = "Repository name to show")]
+        name: String,
+        #[arg(long, default_value = "", help = "Bitbucket workspace")]
+        workspace: String,
+        #[arg(long, default_value = "", help = "Azure DevOps organization")]
+        organization: String,
+        #[arg(long, default_value = "", help = "CodeCommit AWS region")]
+        region: String,
+    },
+    #[command(about = "Remove an approval (its ID is in `gz admin git-repos list`)")]
+    Remove {
+        #[arg(help = "Registry ID")]
+        registry_id: u64,
+        #[command(flatten)]
+        confirm: Confirm,
+    },
+}
+
+#[derive(Subcommand, Debug)]
+pub enum AdminMigrationsAction {
+    #[command(
+        about = "Each site's schema version and pending migrations",
+        long_about = "Each site's database migration state from Site Manager: the newest version applied, how many migrations there are, which are pending, which changed after they were applied, and versions the site has that this release does not know. Admin group only, read from the admin console."
+    )]
+    Status {
+        #[arg(long, help = "Only this site")]
+        site: Option<String>,
+    },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]

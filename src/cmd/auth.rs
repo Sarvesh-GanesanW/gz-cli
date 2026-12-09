@@ -12,6 +12,8 @@ use crate::oauth;
 use crate::output::{self, OutputFormat};
 use crate::webapp;
 
+mod password;
+
 pub async fn run(rt: &Runtime, action: &AuthAction) -> Result<()> {
     match action {
         AuthAction::Login { api_key: true, .. } => save_api_key(rt).await,
@@ -21,6 +23,10 @@ pub async fn run(rt: &Runtime, action: &AuthAction) -> Result<()> {
             mfa_code,
             ..
         } => login(rt, username.clone(), *password_stdin, mfa_code.clone()).await,
+        AuthAction::Password {
+            password_stdin,
+            mfa_code,
+        } => password::run(rt, *password_stdin, mfa_code.clone()).await,
         AuthAction::Status => status(rt).await,
         AuthAction::Logout { local_only } => logout(rt, *local_only).await,
         AuthAction::McpToken {
@@ -137,16 +143,17 @@ fn new_password_answers(
     Ok((new_password, attributes))
 }
 
-/// Asks for the new password twice without echo, again if the two differ.
-fn prompt_new_password() -> Result<String> {
+/// Asks for the new password twice without echo, again if the two differ
+/// or the first breaks the pool's password policy.
+pub(crate) fn prompt_new_password() -> Result<String> {
     const ATTEMPTS: usize = 3;
     for _ in 0..ATTEMPTS {
         let first =
             rpassword::prompt_password("New password: ").context("cannot read the new password")?;
         let again = rpassword::prompt_password("Repeat new password: ")
             .context("cannot read the new password")?;
-        if first.is_empty() {
-            output::warn("the new password cannot be empty");
+        if let Some(problem) = cognito::password_policy_problem(&first) {
+            output::warn(&problem);
         } else if first != again {
             output::warn("the two passwords differ; try again");
         } else {
@@ -199,7 +206,7 @@ fn read_password(from_stdin: bool) -> Result<String> {
 
 /// Prompts without echo on a terminal, else reads one line from stdin.
 /// Secrets never come from argv, where other processes can see them.
-fn read_secret(label: &str, from_stdin: bool) -> Result<String> {
+pub(crate) fn read_secret(label: &str, from_stdin: bool) -> Result<String> {
     if !from_stdin && std::io::stdin().is_terminal() {
         return rpassword::prompt_password(format!("{label}: "))
             .with_context(|| format!("cannot read {}", label.to_lowercase()));

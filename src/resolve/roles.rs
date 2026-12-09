@@ -303,6 +303,8 @@ mod tests {
             "snapshot",
             // A lineage asset: the lineage API looks assets up by id only.
             "asset",
+            // A git registry row (`gz admin git-repos remove`): it has no name.
+            "registry_id",
         ];
         let tree = command_tree();
         let mut missing = Vec::new();

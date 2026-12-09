@@ -11,12 +11,22 @@ use reqwest::Method;
 use serde_json::{json, Map, Value};
 
 use crate::cli::{
-    AdminAction, AdminBudgetsAction, AdminEmailsAction, AdminGroupsAction, AdminUsersAction,
-    BudgetSubject, Confirm,
+    AdminAction, AdminBudgetsAction, AdminEmailsAction, AdminGroupsAction, AdminMigrationsAction,
+    AdminUsersAction, BudgetSubject, Confirm,
 };
 use crate::cmd::{seg, Runtime};
 use crate::http::{ADMIN_QUERIES, NOTIFICATIONS};
 use crate::output::{self, OutputFormat};
+
+mod access;
+mod git_repos;
+mod group_members;
+mod migrations;
+mod sites;
+mod user_import;
+mod user_password;
+
+use group_members::{Change, Members};
 
 const CHAT: &str = "chat";
 const ADMIN: &str = "admin";
@@ -29,7 +39,11 @@ pub async fn run(rt: &Runtime, action: &AdminAction) -> Result<()> {
         AdminAction::Users { action } => users(rt, action).await,
         AdminAction::Groups { action } => groups(rt, action).await,
         AdminAction::Budgets { action } => budgets(rt, action).await,
-        AdminAction::Sites => rt.get(ADMIN, "/admin/site", &[]).await,
+        AdminAction::Sites { action } => sites::run(rt, action.as_ref()).await,
+        AdminAction::GitRepos { action } => git_repos::run(rt, action).await,
+        AdminAction::Migrations {
+            action: AdminMigrationsAction::Status { site },
+        } => migrations::status(rt, site.as_deref()).await,
         AdminAction::Emails { action } => emails(rt, action).await,
         AdminAction::Client => rt.get(ADMIN, "/admin/client", &[]).await,
         AdminAction::Billing { year, month, site } => {
@@ -115,6 +129,15 @@ async fn users(rt: &Runtime, action: &AdminUsersAction) -> Result<()> {
         AdminUsersAction::Enable { username } => {
             post("/enableUser", json!({"username": username})).await
         }
+        AdminUsersAction::SetPassword {
+            username,
+            password_stdin,
+            confirm: c,
+        } => user_password::set_password(rt, username, *password_stdin, *c).await,
+        AdminUsersAction::Import { file, wait } => user_import::import(rt, file, *wait).await,
+        AdminUsersAction::ImportStatus { job_id, wait } => {
+            user_import::status(rt, job_id, *wait).await
+        }
         AdminUsersAction::Groups { username } => {
             let query = [("username".to_string(), username.clone())];
             let value = rt
@@ -193,6 +216,29 @@ async fn groups(rt: &Runtime, action: &AdminGroupsAction) -> Result<()> {
             confirm(*c, &format!("Delete group {name}?"))?;
             let path = format!("/deleteGroup/{}", seg(name));
             rt.send(ADMIN_QUERIES, Method::POST, &path, json!({})).await
+        }
+        AdminGroupsAction::AddMembers {
+            group,
+            users,
+            from_file,
+        } => {
+            let members = Members {
+                listed: users,
+                from_file: from_file.as_deref(),
+            };
+            group_members::change(rt, Change::Add, group, &members, None).await
+        }
+        AdminGroupsAction::RemoveMembers {
+            group,
+            users,
+            from_file,
+            confirm: c,
+        } => {
+            let members = Members {
+                listed: users,
+                from_file: from_file.as_deref(),
+            };
+            group_members::change(rt, Change::Remove, group, &members, Some(*c)).await
         }
         AdminGroupsAction::System => rt.get(ADMIN_QUERIES, "/listSystemGroups", &[]).await,
         AdminGroupsAction::Workspace => rt.get(ADMIN_QUERIES, "/listWorkspaceGroups", &[]).await,
