@@ -1397,6 +1397,8 @@ pub struct SqlArgs {
     #[command(flatten)]
     pub shell: ShellArgs,
     #[command(flatten)]
+    pub workers: WorkerArgs,
+    #[command(flatten)]
     pub scan: ScanArgs,
 }
 
@@ -1427,15 +1429,39 @@ pub struct ShellArgs {
     pub keep_session: bool,
 }
 
+/// How many workers a session `gz sql` starts may use.
+#[derive(Args, Debug, Clone, Copy, Default)]
+pub struct WorkerArgs {
+    #[arg(
+        long,
+        value_name = "N",
+        help = "Workers a new session starts with (default 2, as in the web editor; at most --max-workers)"
+    )]
+    pub min_workers: Option<u32>,
+    #[arg(
+        long,
+        value_name = "N",
+        help = "Most workers a new session may scale to, 1 to 1000 (default 100, as in the web editor)"
+    )]
+    pub max_workers: Option<u32>,
+}
+
 #[derive(Subcommand, Debug)]
 pub enum SqlAction {
     #[command(about = "Interactive SQL shell (same as bare `gz sql` in a terminal)")]
-    Shell(ShellArgs),
+    Shell {
+        #[command(flatten)]
+        shell: ShellArgs,
+        #[command(flatten)]
+        workers: WorkerArgs,
+    },
     #[command(about = "Run every statement in a .sql file and print the results")]
     RunFile {
         file: String,
         #[command(flatten)]
         shell: ShellArgs,
+        #[command(flatten)]
+        workers: WorkerArgs,
     },
     #[command(about = "Run a SQL query (connectionConfig via --data)")]
     Run {
@@ -1497,10 +1523,37 @@ pub enum SqlAction {
         session_id: String,
         execution_id: String,
     },
-    #[command(about = "Start a lakehouse session")]
+    #[command(
+        about = "Start a lakehouse session (waits until its Spark pod is ready)",
+        after_help = "Examples:\n  gz sql start-session --warehouse Sales --compute small\n  \
+gz sql start-session --warehouse Sales --compute small --min-workers 4 --max-workers 20\n\n\
+Worker counts not given are the web editor's: 2 to start with, scaling to at most 100. \
+The provider accepts a maximum of 1 to 1000, and a session never starts above its maximum. \
+`--data` adds raw body fields (connectionConfig, socketConnectionId); flags win over it."
+    )]
     StartSession {
-        #[command(flatten)]
-        body: BodyArgs,
+        #[arg(long, help = "Warehouse name or id the session works on")]
+        warehouse: Option<String>,
+        #[arg(long, help = "Compute size name or id, e.g. small")]
+        compute: Option<String>,
+        #[arg(
+            long,
+            value_name = "N",
+            help = "Workers the session starts with (default 2)"
+        )]
+        min_workers: Option<u32>,
+        #[arg(
+            long,
+            value_name = "N",
+            help = "Most workers the session may scale to, 1 to 1000 (default 100)"
+        )]
+        max_workers: Option<u32>,
+        #[arg(
+            long,
+            value_name = "JSON|@FILE|@-",
+            help = "Raw body fields merged in (e.g. connectionConfig); the flags above win"
+        )]
+        data: Option<String>,
     },
     #[command(about = "Stop the session `gz sql` left running (or the one given)")]
     Stop {
@@ -1555,6 +1608,42 @@ Groundzero has no price for a lakehouse query."
     MaxScan {
         #[arg(value_name = "SIZE|off")]
         size: Option<String>,
+    },
+    #[command(
+        about = "Your statements on a warehouse, newest first (from its audit log)",
+        after_help = "Each row shows when it ran, the statement, how it ended, how long it took, \
+the rows it returned and the rows it read. A page holds 100 statements unless --page-size says \
+otherwise; when there are older ones, gz prints the command for the next page.\n\n\
+Examples:\n  gz sql history Sales\n  gz sql history Sales --lookback-days 30 --page-size 50\n  \
+gz sql history Sales --user alice     (site admins only)\n  gz -o json sql history Sales"
+    )]
+    History {
+        #[arg(help = "Warehouse name")]
+        warehouse: String,
+        #[arg(
+            long,
+            value_name = "N",
+            help = "Statements per page, 1 to 500 (default 100)"
+        )]
+        page_size: Option<u32>,
+        #[arg(
+            long,
+            value_name = "CURSOR",
+            help = "Start after this point: the cursor gz printed for the next page"
+        )]
+        cursor: Option<String>,
+        #[arg(
+            long,
+            value_name = "DAYS",
+            help = "How many days back to look, up to 3650; 0 looks back without limit (default 7)"
+        )]
+        lookback_days: Option<u32>,
+        #[arg(
+            long,
+            value_name = "NAME",
+            help = "Read another user's history (site admins only)"
+        )]
+        user: Option<String>,
     },
 }
 

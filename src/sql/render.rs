@@ -11,11 +11,14 @@ use unicode_width::UnicodeWidthStr;
 use crate::code_ui::items::Item;
 use crate::sql::menu::Menu;
 use crate::sql::results;
+use crate::sql::reuse::Reuse;
 use crate::sql::state::{Entry, ShellState};
 use crate::tui::theme;
 
 /// Input lines shown before the box scrolls.
 const MAX_INPUT_ROWS: usize = 10;
+/// Estimate rows shown live while a progressive query runs.
+const LIVE_ESTIMATE_ROWS: usize = 8;
 
 pub fn entry_lines(entry: &Entry, width: usize) -> Vec<Line<'static>> {
     let mut lines = match entry {
@@ -28,11 +31,14 @@ pub fn entry_lines(entry: &Entry, width: usize) -> Vec<Line<'static>> {
             page,
             elapsed,
             expanded,
+            reuse,
         } => {
             let mut rows = results::render(page, width, *expanded);
             rows.push(results::summary(page, *elapsed));
+            rows.extend(reuse_lines(reuse.as_ref(), width));
             rows
         }
+        Entry::Estimate(view) => view.lines(width, usize::MAX),
         Entry::Described(description) => description.lines(width),
         Entry::Done { message, elapsed } => {
             let mut text = message.clone();
@@ -72,6 +78,34 @@ pub fn entry_lines(entry: &Entry, width: usize) -> Vec<Line<'static>> {
             .collect(),
     };
     lines.push(Line::from(""));
+    lines
+}
+
+/// `Reused · 1,000 new rows merged` and what it means, for an answer the
+/// session found stored.
+fn reuse_lines(reuse: Option<&Reuse>, width: usize) -> Vec<Line<'static>> {
+    let Some(chip) = reuse.and_then(Reuse::chip) else {
+        return Vec::new();
+    };
+    let mut lines = vec![Line::from(Span::styled(
+        chip.label,
+        Style::default().fg(theme::OK).add_modifier(Modifier::BOLD),
+    ))];
+    lines.extend(
+        crate::tui::chat::wrap(&chip.meaning, width.saturating_sub(2).max(10))
+            .into_iter()
+            .map(|piece| Line::from(Span::styled(format!("  {piece}"), theme::muted()))),
+    );
+    lines
+}
+
+/// The running statement's estimate, as many lines as fit in `room`.
+fn estimate_lines(state: &ShellState, width: usize, room: usize) -> Vec<Line<'static>> {
+    let Some(view) = &state.estimate else {
+        return Vec::new();
+    };
+    let mut lines = view.lines(width, LIVE_ESTIMATE_ROWS);
+    lines.truncate(room);
     lines
 }
 
@@ -132,12 +166,20 @@ fn input_rows(state: &ShellState) -> usize {
     state.input.lines().len().clamp(1, MAX_INPUT_ROWS)
 }
 
-/// Rows the live region needs: spinner, rules, input, completion menu,
-/// mode line.
-pub fn live_height(state: &ShellState, max: u16) -> u16 {
+/// Rows the live region needs without an estimate: spinner, rules, input,
+/// completion menu, mode line.
+fn base_height(state: &ShellState) -> usize {
     let spinner = usize::from(state.is_busy());
     let menu = usize::from(state.menu.is_some());
-    let rows = spinner + 2 + input_rows(state) + menu + 1;
+    spinner + 2 + input_rows(state) + menu + 1
+}
+
+/// Rows the live region needs: a running query's estimate over the
+/// spinner, rules, input, completion menu and mode line.
+pub fn live_height(state: &ShellState, width: usize, max: u16) -> u16 {
+    let base = base_height(state);
+    let room = (max as usize).saturating_sub(base);
+    let rows = base + estimate_lines(state, width, room).len();
     (rows as u16).min(max.max(4))
 }
 
@@ -241,6 +283,10 @@ pub fn draw_live(frame: &mut Frame, state: &ShellState) {
             *y += 1;
         }
     };
+    let room = (area.height as usize).saturating_sub(base_height(state));
+    for estimate in estimate_lines(state, width, room) {
+        line(frame, estimate, &mut y);
+    }
     if let Some((label, since)) = &state.running {
         let spark = theme::SPINNER[(state.tick as usize) % theme::SPINNER.len()];
         line(
@@ -300,7 +346,7 @@ mod tests {
     use ratatui::Terminal;
 
     fn screen(state: &mut ShellState, width: u16) -> String {
-        let height = live_height(state, 20);
+        let height = live_height(state, width as usize, 20);
         let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
         terminal.draw(|f| draw_live(f, state)).unwrap();
         let buffer = terminal.backend().buffer().clone();
@@ -363,6 +409,44 @@ mod tests {
         assert!(screen(&mut state, 100).contains("\\o out.csv"));
         state.session_state_is("Stopped".into());
         assert!(screen(&mut state, 100).contains("Session stopped · y restarts it"));
+    }
+
+    #[test]
+    fn a_running_estimate_shows_above_the_spinner() {
+        let mut state = ShellState::new("wh".into(), History::load(None));
+        state.submit("select 1;");
+        state.estimate(crate::sql::progressive::EstimateUpdate::View(Some(
+            crate::sql::progressive::tests::sample_view(),
+        )));
+        let out = screen(&mut state, 120);
+        let pill = out.find("Estimate · 12% read").expect(&out);
+        let spinner = out.find("Running…").expect(&out);
+        assert!(pill < spinner, "{out}");
+    }
+
+    #[test]
+    fn a_reused_answer_shows_its_chip_and_meaning() {
+        let page = crate::sql::results::parse_page(
+            &serde_json::json!({"data": [{"a": 1}], "pageNumber": 1, "hasMore": false}),
+        );
+        let reuse = crate::sql::reuse::parse(
+            &serde_json::json!({"reuse": {"kind": "appended", "appendedRows": 3}}),
+        );
+        let lines = entry_lines(
+            &Entry::Rows {
+                page,
+                elapsed: None,
+                expanded: false,
+                reuse,
+            },
+            100,
+        );
+        let text = plain(&lines);
+        assert!(text.contains("Reused · 3 new rows merged"), "{text}");
+        assert!(
+            text.contains("Only the 3 rows added to its tables since"),
+            "{text}"
+        );
     }
 
     #[test]

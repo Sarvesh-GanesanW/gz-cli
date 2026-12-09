@@ -61,6 +61,8 @@ pub mod review;
 pub mod run_wait;
 pub mod search;
 pub mod skills;
+pub mod sql_history;
+pub mod sql_session;
 pub mod status;
 pub mod stream;
 pub mod sub_agents;
@@ -246,7 +248,8 @@ pub async fn dispatch(rt: &Runtime, command: &Command) -> Result<()> {
         Command::Sql(args) => match &args.action {
             None => {
                 let max_scan = args.scan.max_scan.as_deref();
-                crate::sql::run(rt, &args.shell, crate::sql::Source::Auto, max_scan).await
+                let source = crate::sql::Source::Auto;
+                crate::sql::run_with_workers(rt, &args.shell, &args.workers, source, max_scan).await
             }
             Some(action) => lakehouse::sql(rt, action, &args.scan).await,
         },

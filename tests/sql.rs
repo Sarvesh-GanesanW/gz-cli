@@ -251,8 +251,13 @@ fn runs_a_file_through_the_whole_session_lifecycle() {
         ]
     );
     let log = log.lock().unwrap();
-    assert_eq!(log[2].body, json!({"computeId": 1000, "warehouseId": 1108}));
+    assert_eq!(
+        log[2].body,
+        json!({"computeId": 1000, "warehouseId": 1108, "minimumWorkers": 2, "maximumWorkers": 100}),
+        "the web editor's worker counts"
+    );
     let submit = &log[3].body;
+    assert_eq!(submit["progressive"], true, "asks for estimates");
     assert_eq!(submit["catalog"], "GZWarehousePROD");
     assert_eq!(submit["sessionId"], "s1");
     assert_eq!(submit["asyncQuery"], true);

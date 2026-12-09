@@ -13,8 +13,11 @@ use serde_json::{json, Value};
 
 use crate::cmd::seg;
 use crate::http::ApiClient;
+use crate::sql::progressive::{self, Change, EstimateSink, EstimateUpdate, EstimateView};
 use crate::sql::recovery;
 use crate::sql::results::{self, Page, Reply};
+use crate::sql::reuse::{self, Reuse};
+use crate::sql::workers::Workers;
 
 const SVC: &str = "lakehouse";
 /// Starting a session waits for its Spark pod, often a minute or more.
@@ -41,6 +44,17 @@ const RESTART_RETRY: Duration = Duration::from_secs(5);
 pub const RESTART_WAIT_ENDED: &str =
     "The session is still restarting, so this statement was not sent. Run it again when the session is back.";
 
+/// What a run says of a query the user stopped.
+pub const CANCELLED: &str = "Query cancelled";
+/// How often a progressive query's estimate is read, as in the web editor
+/// (lakehouseEstimatePoller.js `ESTIMATE_POLL_INTERVAL_MS`).
+const ESTIMATE_POLL: Duration = Duration::from_secs(1);
+/// The longest wait between estimate reads after failures
+/// (`ESTIMATE_POLL_MAX_BACKOFF_MS`).
+const ESTIMATE_MAX_BACKOFF: Duration = Duration::from_secs(8);
+/// HTTP status of a query (or its estimates) the session no longer has.
+const NOT_FOUND: &str = "HTTP 404";
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Warehouse {
     pub id: i64,
@@ -63,6 +77,8 @@ pub struct Outcome {
     pub query_id: Option<String>,
     pub reply: Reply,
     pub elapsed: Duration,
+    /// How the session answered, when its reply said (answer reuse).
+    pub reuse: Option<Reuse>,
 }
 
 #[derive(Clone)]
@@ -149,11 +165,23 @@ impl Lakehouse {
         Ok(recovery::parse(&value["response"]))
     }
 
-    /// Starts a session; the server answers once the session is ready.
-    pub async fn start(&self, compute: i64, warehouse: i64) -> Result<String> {
-        let body = json!({"computeId": compute, "warehouseId": warehouse});
-        let value = self
-            .http
+    /// Starts a session with `workers`, as the web editor does; the server
+    /// answers once the session is ready.
+    pub async fn start(&self, compute: i64, warehouse: i64, workers: Workers) -> Result<String> {
+        let mut body = json!({"computeId": compute, "warehouseId": warehouse});
+        for (key, value) in workers.body_fields() {
+            body[key] = value;
+        }
+        let value = self.start_body(body).await?;
+        value["response"]["sessionId"]
+            .as_str()
+            .map(str::to_string)
+            .context("the session started without an id")
+    }
+
+    /// `POST /lakehouse/startsession` with `body` as given; the reply.
+    pub async fn start_body(&self, body: Value) -> Result<Value> {
+        self.http
             .request_json_timeout(
                 SVC,
                 Method::POST,
@@ -162,11 +190,7 @@ impl Lakehouse {
                 START_TIMEOUT,
             )
             .await
-            .context("cannot start a lakehouse session")?;
-        value["response"]["sessionId"]
-            .as_str()
-            .map(str::to_string)
-            .context("the session started without an id")
+            .context("cannot start a lakehouse session")
     }
 
     pub async fn stop(&self, session: &str) -> Result<()> {
@@ -177,16 +201,33 @@ impl Lakehouse {
             .map(|_| ())
     }
 
-    /// Runs one statement: submit, wait while it runs, read its first page.
-    pub async fn run(
+    /// Runs one statement asking for progressive estimates, as the web
+    /// editor's own runs do; `estimates` hears each new one while the query
+    /// runs.
+    pub async fn run_progressive(
         &self,
         session: &str,
         warehouse: &str,
         statement: &str,
         running: &RunningQuery,
+        estimates: &EstimateSink,
+    ) -> Result<Outcome> {
+        self.run_with(session, warehouse, statement, running, Some(estimates))
+            .await
+    }
+
+    /// Runs one statement: submit, wait while it runs (reading estimates
+    /// when `estimates` listens), read its first page.
+    async fn run_with(
+        &self,
+        session: &str,
+        warehouse: &str,
+        statement: &str,
+        running: &RunningQuery,
+        estimates: Option<&EstimateSink>,
     ) -> Result<Outcome> {
         let started = Instant::now();
-        let body = json!({
+        let mut body = json!({
             "query": statement,
             "catalog": warehouse,
             "sessionId": session,
@@ -198,29 +239,133 @@ impl Lakehouse {
             // JSON from /queryresults.
             "resultFormat": "arrow",
         });
+        if estimates.is_some() {
+            // The session publishes estimates only when asked
+            // (lakehouse_queries.py `_request_context`).
+            body["progressive"] = json!(true);
+        }
         let value = self
             .http
             .request_json(SVC, Method::POST, "/lakehouse/submitquery", &[], Some(body))
             .await?;
         let query_id = value["queryExecutionId"].as_str().map(str::to_string);
-        let mut reply = results::parse_reply(&value["response"]);
+        let response = &value["response"];
+        let mut reply = results::parse_reply(response);
+        let mut reuse = reuse::parse(response);
         if matches!(reply, Reply::Running | Reply::Stored) {
             let id = query_id
                 .clone()
                 .context("the session kept the query but gave no id")?;
             if reply == Reply::Running {
+                let offers_estimates = response["progressive"] == json!(true);
                 set_running(running, Some(id.clone()));
-                let waited = self.wait(session, &id).await;
+                let waited = match estimates {
+                    Some(sink) => {
+                        self.wait_with_estimates(session, &id, offers_estimates, sink)
+                            .await
+                    }
+                    None => self.wait(session, &id, None).await,
+                };
                 set_running(running, None);
                 waited?;
             }
-            reply = Reply::Rows(self.page(session, &id, warehouse, 1).await?);
+            let (page, page_reuse) = self
+                .page_and_reuse(session, &id, warehouse, 1, PAGE_SIZE)
+                .await?;
+            // A page read by id keeps what its submit reply said, unless it
+            // says so itself (web answerReuseModel.js `withSubmitReuse`).
+            reuse = page_reuse.or(reuse);
+            reply = Reply::Rows(page);
         }
         Ok(Outcome {
             query_id,
             reply,
             elapsed: started.elapsed(),
+            reuse,
         })
+    }
+
+    /// Waits for the query while its estimates are read beside the wait,
+    /// from the moment the session says it has some: at once when the
+    /// submit reply said so, else on the first status that does. The wait
+    /// alone decides when the query has ended.
+    async fn wait_with_estimates(
+        &self,
+        session: &str,
+        query: &str,
+        offers_estimates: bool,
+        sink: &EstimateSink,
+    ) -> Result<()> {
+        let (offers, mut offered) = tokio::sync::watch::channel(offers_estimates);
+        let estimates = async {
+            if offered.wait_for(|is_offered| *is_offered).await.is_ok() {
+                self.watch_estimates(session, query, sink).await;
+            }
+            std::future::pending::<()>().await
+        };
+        tokio::select! {
+            waited = self.wait(session, query, Some(&offers)) => waited,
+            () = estimates => unreachable!("the estimate reader never ends the wait"),
+        }
+    }
+
+    /// Reads the query's estimates about every second, asking only for
+    /// versions newer than the last one read, and passes on each change.
+    /// Ends when the query or its estimating ends, when the estimates are
+    /// gone (404), or when a reply breaks the contract; failures back off
+    /// (web lakehouseEstimatePoller.js).
+    async fn watch_estimates(&self, session: &str, query: &str, sink: &EstimateSink) {
+        let mut view: Option<EstimateView> = None;
+        let mut version: Option<u64> = None;
+        let mut failures: u32 = 0;
+        loop {
+            let value = match self.estimate(session, query, version).await {
+                Ok(value) => value,
+                Err(err) if format!("{err:#}").contains(NOT_FOUND) => return,
+                Err(_) => {
+                    failures += 1;
+                    tokio::time::sleep(estimate_backoff(failures)).await;
+                    continue;
+                }
+            };
+            let Ok(reply) = progressive::parse_reply(&value["response"]) else {
+                sink(EstimateUpdate::Unreadable);
+                return;
+            };
+            failures = 0;
+            if let progressive::ReplyEstimate::Full(estimate) = &reply.estimate {
+                version = Some(estimate.version);
+            }
+            if let Change::To(next) = progressive::next_view(view.as_ref(), &reply) {
+                view = next;
+                sink(EstimateUpdate::View(view.clone()));
+            }
+            if reply.is_over() {
+                return;
+            }
+            tokio::time::sleep(ESTIMATE_POLL).await;
+        }
+    }
+
+    /// The latest estimate of a progressive query; `after` (the version on
+    /// show) makes a reply with nothing newer `{unchanged: true}`.
+    pub async fn estimate(&self, session: &str, query: &str, after: Option<u64>) -> Result<Value> {
+        let path = format!("/lakehouse/queryestimate/{}/{}", seg(session), seg(query));
+        let params: Vec<(String, String)> = after
+            .map(|version| vec![("after".to_string(), version.to_string())])
+            .unwrap_or_default();
+        let value = self
+            .http
+            .request_json(SVC, Method::GET, &path, &params, None)
+            .await?;
+        // A refusal the provider relayed inside a 200 counts as one too.
+        match value["status"].as_u64() {
+            Some(status) if status != 200 => bail!(
+                "HTTP {status}: {}",
+                crate::http::error_detail(&value["response"].to_string())
+            ),
+            _ => Ok(value),
+        }
     }
 
     /// [`Self::run`], sending the statement again while the provider turns it
@@ -233,10 +378,14 @@ impl Lakehouse {
         warehouse: &str,
         statement: &str,
         running: &RunningQuery,
+        estimates: Option<&EstimateSink>,
     ) -> Result<Outcome> {
         let started = Instant::now();
         loop {
-            let error = match self.run(session, warehouse, statement, running).await {
+            let ran = self
+                .run_with(session, warehouse, statement, running, estimates)
+                .await;
+            let error = match ran {
                 Ok(outcome) => return Ok(outcome),
                 Err(err) => err,
             };
@@ -252,8 +401,14 @@ impl Lakehouse {
     }
 
     /// Polls a running query until it finishes; errors if it fails or is
-    /// cancelled.
-    async fn wait(&self, session: &str, query: &str) -> Result<()> {
+    /// cancelled. `offers` hears when a status first says the query has
+    /// progressive estimates.
+    async fn wait(
+        &self,
+        session: &str,
+        query: &str,
+        offers: Option<&tokio::sync::watch::Sender<bool>>,
+    ) -> Result<()> {
         let path = format!("/lakehouse/querystatus/{}/{}", seg(session), seg(query));
         for poll in 0.. {
             tokio::time::sleep(if poll < FAST_POLLS {
@@ -267,10 +422,13 @@ impl Lakehouse {
                 .request_json(SVC, Method::GET, &path, &[], None)
                 .await?;
             let status = &value["response"];
+            if let (Some(offers), true) = (offers, status["progressive"] == json!(true)) {
+                offers.send_replace(true);
+            }
             match status["status"].as_str().unwrap_or_default() {
                 "SUCCEEDED" => return Ok(()),
                 "FAILED" => bail!("{}", status["error"].as_str().unwrap_or("the query failed")),
-                "CANCELLED" => bail!("Query cancelled"),
+                "CANCELLED" => bail!(CANCELLED),
                 _ => {}
             }
         }
@@ -298,6 +456,20 @@ impl Lakehouse {
         number: u32,
         size: u32,
     ) -> Result<Page> {
+        self.page_and_reuse(session, query, warehouse, number, size)
+            .await
+            .map(|(page, _)| page)
+    }
+
+    /// A page and what it says of how the answer was found.
+    async fn page_and_reuse(
+        &self,
+        session: &str,
+        query: &str,
+        warehouse: &str,
+        number: u32,
+        size: u32,
+    ) -> Result<(Page, Option<Reuse>)> {
         let path = format!("/lakehouse/queryresults/{}/{}", seg(session), seg(query));
         let params = [
             ("pageNumber".to_string(), number.to_string()),
@@ -317,7 +489,8 @@ impl Lakehouse {
                     err
                 }
             })?;
-        Ok(results::parse_page(&value["response"]))
+        let response = &value["response"];
+        Ok((results::parse_page(response), reuse::parse(response)))
     }
 
     /// Every column of every table in `warehouse`, one row each (see
@@ -359,6 +532,13 @@ fn restart_retry(error: &str) -> Duration {
         .and_then(|(secs, _)| secs.parse::<u64>().ok())
         .map(|secs| Duration::from_secs(secs.max(1)))
         .unwrap_or(RESTART_RETRY)
+}
+
+/// The wait after `failures` failed estimate reads in a row.
+fn estimate_backoff(failures: u32) -> Duration {
+    ESTIMATE_POLL
+        .saturating_mul(2u32.saturating_pow(failures))
+        .min(ESTIMATE_MAX_BACKOFF)
 }
 
 fn set_running(running: &RunningQuery, query: Option<String>) {

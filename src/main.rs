@@ -114,7 +114,7 @@ fn is_sql_shell(command: &crate::cli::Command) -> bool {
     matches!(
         command,
         crate::cli::Command::Sql(crate::cli::SqlArgs {
-            action: None | Some(crate::cli::SqlAction::Shell(_)),
+            action: None | Some(crate::cli::SqlAction::Shell { .. }),
             ..
         })
     )

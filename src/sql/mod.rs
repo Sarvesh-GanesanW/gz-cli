@@ -12,16 +12,22 @@ pub mod history;
 pub mod menu;
 pub mod meta;
 mod parquet_out;
+pub mod progressive;
+pub mod query_history;
 pub mod recovery;
 pub mod render;
+pub mod restart_news;
 pub mod results;
+pub mod reuse;
 pub mod save;
 pub mod scan_limit;
 pub mod session;
 pub mod state;
 pub mod statements;
+mod stderr_block;
 pub mod tables;
 pub mod tokens;
+pub mod workers;
 
 use std::io::{IsTerminal, Read};
 use std::path::{Path, PathBuf};
@@ -33,13 +39,16 @@ use crossterm::event::{self, Event, KeyEventKind};
 use serde_json::{json, Value};
 use tokio::sync::mpsc;
 
-use crate::cli::ShellArgs;
+use crate::cli::{ShellArgs, WorkerArgs};
 use crate::cmd::Runtime;
 use crate::inline_term::{InlineTerm, TerminalGuard};
 use crate::output::{self, OutputFormat};
+use progressive::{EstimateSink, EstimateUpdate, EstimateView, Settled};
+use restart_news::SeenStore;
 use results::{Page, Reply};
-use session::{Compute, Lakehouse, RunningQuery, Warehouse};
+use session::{Compute, Lakehouse, Outcome, RunningQuery, Warehouse};
 use state::{Done, Effect, SaveSource, ShellState};
+use workers::Workers;
 
 /// Redraw and keyboard poll interval.
 const FRAME: Duration = Duration::from_millis(50);
@@ -52,6 +61,8 @@ const RECOVERY_CHECK: Duration = Duration::from_secs(5);
 const MAX_PAGES: u32 = 1000;
 /// Width used for tables when output is not a terminal.
 const PIPE_WIDTH: usize = 200;
+/// Estimate rows a script draws on stderr while its query runs.
+const SCRIPT_ESTIMATE_ROWS: usize = 10;
 
 /// Where the SQL comes from.
 pub enum Source {
@@ -70,16 +81,49 @@ struct Connection {
     warehouse: Warehouse,
     compute: String,
     reused: bool,
+    /// The session's state when gz connected (`Running`, `Restarting`).
+    state: String,
+}
+
+/// The workers a session gz starts may use, and whether the user chose
+/// them (they do not apply to a session that is reused).
+#[derive(Debug, Clone, Copy, Default)]
+struct WorkerChoice {
+    workers: Workers,
+    is_asked: bool,
+}
+
+impl WorkerChoice {
+    fn from_flags(flags: &WorkerArgs) -> Result<Self> {
+        Ok(Self {
+            workers: Workers::from_flags(flags.min_workers, flags.max_workers)?,
+            is_asked: Workers::were_asked_for(flags.min_workers, flags.max_workers),
+        })
+    }
 }
 
 /// Runs the shell, or a script under the scan limit (`--max-scan`, else
-/// the profile's `sql_max_scan`; the interactive shell has none).
+/// the profile's `sql_max_scan`; the interactive shell has none). A new
+/// session gets the web editor's worker counts.
 pub async fn run(
     rt: &Runtime,
     options: &ShellArgs,
     source: Source,
     max_scan: Option<&str>,
 ) -> Result<()> {
+    run_with_workers(rt, options, &WorkerArgs::default(), source, max_scan).await
+}
+
+/// [`run`], starting any new session with `--min-workers` /
+/// `--max-workers`, checked before anything else happens.
+pub async fn run_with_workers(
+    rt: &Runtime,
+    options: &ShellArgs,
+    worker_flags: &WorkerArgs,
+    source: Source,
+    max_scan: Option<&str>,
+) -> Result<()> {
+    let workers = WorkerChoice::from_flags(worker_flags)?;
     let terminal = std::io::stdin().is_terminal() && std::io::stdout().is_terminal();
     let script = match &source {
         Source::Interactive if !terminal => {
@@ -103,9 +147,9 @@ pub async fn run(
         check_scan(rt, options, text, max_scan).await?;
     }
     let lake = Lakehouse::new(rt.http.clone());
-    let connection = connect(rt, &lake, options, script.is_none()).await?;
+    let connection = connect(rt, &lake, options, script.is_none(), workers).await?;
     let (outcome, connection) = match &script {
-        None => repl(rt, options, &lake, connection).await,
+        None => repl(rt, options, workers.workers, &lake, connection).await,
         Some(text) => (run_script(rt, &lake, &connection, text).await, connection),
     };
     finish_session(rt, &lake, &connection, options.keep_session).await;
@@ -159,7 +203,7 @@ impl Runner {
     pub async fn open(rt: &Runtime, options: &ShellArgs) -> Result<Self> {
         let lake = Lakehouse::new(rt.http.clone());
         let interactive = std::io::stdin().is_terminal() && std::io::stderr().is_terminal();
-        let connection = connect(rt, &lake, options, interactive).await?;
+        let connection = connect(rt, &lake, options, interactive, WorkerChoice::default()).await?;
         Ok(Self {
             lake,
             connection,
@@ -176,6 +220,7 @@ impl Runner {
                 &self.connection.warehouse.name,
                 statement,
                 &self.running,
+                None,
             )
             .await
             .map_err(|err| anyhow::anyhow!("{}", state::readable_error(&format!("{err:#}"))))?;
@@ -215,6 +260,7 @@ async fn connect(
     lake: &Lakehouse,
     options: &ShellArgs,
     interactive: bool,
+    workers: WorkerChoice,
 ) -> Result<Connection> {
     let profile = &rt.http.resolved().profile;
     let warehouses = lake.warehouses().await?;
@@ -226,16 +272,24 @@ async fn connect(
     )?;
 
     if let Some(id) = reusable_session(profile, &warehouse) {
-        if lake
+        if let Some(state) = lake
             .session_state(&id)
             .await
-            .is_ok_and(|state| session::is_reusable(&state))
+            .ok()
+            .filter(|state| session::is_reusable(state))
         {
+            if workers.is_asked && !rt.quiet {
+                output::info(&format!(
+                    "--min-workers and --max-workers apply to a new session; session {}… is reused as it runs (`gz sql stop` ends it)",
+                    render::short_id(&id)
+                ));
+            }
             return Ok(Connection {
                 session: id,
                 compute: profile.sql_compute.clone().unwrap_or_else(|| "?".into()),
                 warehouse,
                 reused: true,
+                state,
             });
         }
     }
@@ -246,7 +300,7 @@ async fn connect(
         profile.sql_compute.as_deref(),
         interactive,
     )?;
-    let session = start_with_spinner(rt, lake, &warehouse, &compute).await?;
+    let session = start_with_spinner(rt, lake, &warehouse, &compute, workers.workers).await?;
     if let Err(err) = remember_session(
         &rt.http.resolved().profile_name,
         &warehouse,
@@ -260,6 +314,7 @@ async fn connect(
         warehouse,
         compute: compute.name,
         reused: false,
+        state: session::RUNNING.to_string(),
     })
 }
 
@@ -367,6 +422,7 @@ async fn start_with_spinner(
     lake: &Lakehouse,
     warehouse: &Warehouse,
     compute: &Compute,
+    workers: Workers,
 ) -> Result<String> {
     let show = std::io::stderr().is_terminal();
     let bar = show.then(|| {
@@ -376,14 +432,16 @@ async fn start_with_spinner(
                 .unwrap_or_else(|_| indicatif::ProgressStyle::default_spinner()),
         );
         bar.set_message(format!(
-            "Starting a session on {} ({})…",
-            warehouse.name, compute.name
+            "Starting a session on {} ({}, {})…",
+            warehouse.name,
+            compute.name,
+            workers.label()
         ));
         bar.enable_steady_tick(Duration::from_millis(80));
         bar
     });
     let requests_quiet = bar.is_some().then(|| rt.http.caller_progress());
-    let started = lake.start(compute.id, warehouse.id).await;
+    let started = lake.start(compute.id, warehouse.id, workers).await;
     if let Some(bar) = bar {
         bar.finish_and_clear();
     }
@@ -493,15 +551,18 @@ async fn run_script(
         .unwrap_or(PIPE_WIDTH);
     let mut collected: Vec<Value> = Vec::new();
     for statement in script_statements(text) {
-        let outcome = match lake
+        let estimates = ScriptEstimates::new(rt);
+        let ran = lake
             .run_through_restart(
                 &connection.session,
                 &connection.warehouse.name,
                 &statement,
                 &running,
+                Some(&estimates.sink()),
             )
-            .await
-        {
+            .await;
+        estimates.settle(&ran);
+        let outcome = match ran {
             Ok(outcome) => outcome,
             Err(err) => {
                 print_collected(rt.format, &collected)?;
@@ -512,7 +573,7 @@ async fn run_script(
                 );
             }
         };
-        match outcome.reply {
+        match outcome.reply.clone() {
             Reply::Rows(first) => {
                 let page = match &outcome.query_id {
                     Some(id) => all_pages(lake, connection, id, first).await?,
@@ -523,13 +584,23 @@ async fn run_script(
                         print!("{}", render::plain(&results::render(&page, width, false)));
                         let summary = results::summary(&page, Some(outcome.elapsed));
                         eprintln!("{}", render::plain(&[summary]).trim_end());
+                        print_reuse(&outcome);
                     }
-                    OutputFormat::Csv => print!("{}", output::csv_text(&page.columns, &page.rows)),
-                    OutputFormat::Json | OutputFormat::Yaml => collected.push(json!({
-                        "statement": statement,
-                        "columns": page.columns,
-                        "rows": page.rows,
-                    })),
+                    OutputFormat::Csv => {
+                        print!("{}", output::csv_text(&page.columns, &page.rows));
+                        print_reuse(&outcome);
+                    }
+                    OutputFormat::Json | OutputFormat::Yaml => {
+                        let mut result = json!({
+                            "statement": statement,
+                            "columns": page.columns,
+                            "rows": page.rows,
+                        });
+                        if let Some(reuse) = &outcome.reuse {
+                            result["reuse"] = reuse.to_json();
+                        }
+                        collected.push(result);
+                    }
                 }
             }
             Reply::Done(message) => match rt.format {
@@ -542,6 +613,104 @@ async fn run_script(
         }
     }
     print_collected(rt.format, &collected)
+}
+
+/// Says on stderr that an answer was reused, and what that means.
+fn print_reuse(outcome: &Outcome) {
+    if let Some(chip) = outcome.reuse.as_ref().and_then(|reuse| reuse.chip()) {
+        eprintln!("{}: {}", chip.label, chip.meaning);
+    }
+}
+
+/// A script's running estimate, drawn on stderr while its query runs and
+/// settled when it ends: cleared for the exact answer, kept and marked
+/// when the query was stopped.
+struct ScriptEstimates {
+    shown: Option<Arc<Mutex<ShownEstimate>>>,
+}
+
+/// What a script has on stderr for its running statement.
+struct ShownEstimate {
+    stderr: stderr_block::StderrBlock,
+    view: Option<EstimateView>,
+    http: crate::http::ApiClient,
+    /// Hides the per-request spinner once an estimate is drawn.
+    quiet_requests: Option<crate::http::CallerProgress>,
+}
+
+impl ScriptEstimates {
+    fn new(rt: &Runtime) -> Self {
+        let shown = (!rt.quiet).then(|| {
+            Arc::new(Mutex::new(ShownEstimate {
+                stderr: stderr_block::StderrBlock::new(),
+                view: None,
+                http: rt.http.clone(),
+                quiet_requests: None,
+            }))
+        });
+        Self { shown }
+    }
+
+    fn sink(&self) -> EstimateSink {
+        let shown = self.shown.clone();
+        Arc::new(move |update: EstimateUpdate| {
+            let Some(shown) = &shown else { return };
+            let Ok(mut shown) = shown.lock() else { return };
+            shown.update(update);
+        })
+    }
+
+    /// Clears the running estimate; a stopped query keeps its last one on
+    /// stderr, marked as not exact.
+    fn settle(&self, ran: &Result<Outcome>) {
+        let Some(shown) = &self.shown else { return };
+        let Ok(mut guard) = shown.lock() else { return };
+        guard.quiet_requests = None;
+        let ShownEstimate { stderr, view, .. } = &mut *guard;
+        stderr.clear();
+        let how = match ran {
+            Ok(_) => Settled::Succeeded,
+            Err(err) if format!("{err:#}").contains(session::CANCELLED) => Settled::Cancelled,
+            Err(_) => Settled::Failed,
+        };
+        let Some(settled) = view.as_ref().and_then(|v| v.settled(how)) else {
+            return;
+        };
+        if how == Settled::Cancelled {
+            let lines = settled.lines(stderr.width(), SCRIPT_ESTIMATE_ROWS);
+            eprint!("{}", render::plain(&lines));
+            if let Some(message) = settled.stopped_message() {
+                eprintln!("{message}");
+            }
+        }
+    }
+}
+
+impl ShownEstimate {
+    fn update(&mut self, update: EstimateUpdate) {
+        match update {
+            EstimateUpdate::View(next) => {
+                self.view = next;
+                let lines = self
+                    .view
+                    .as_ref()
+                    .map(|view| view.lines(self.stderr.width(), SCRIPT_ESTIMATE_ROWS))
+                    .unwrap_or_default();
+                if lines.is_empty() {
+                    self.stderr.clear();
+                    return;
+                }
+                if self.quiet_requests.is_none() {
+                    self.quiet_requests = Some(self.http.caller_progress());
+                }
+                self.stderr.show(&lines);
+            }
+            EstimateUpdate::Unreadable => {
+                self.stderr.clear();
+                eprintln!("{}", progressive::UNREADABLE_MESSAGE);
+            }
+        }
+    }
 }
 
 fn print_collected(format: OutputFormat, collected: &[Value]) -> Result<()> {
@@ -558,11 +727,15 @@ enum Message {
     Cancelled(Result<(), String>),
     SessionState(String),
     /// What a restarted session put back and interrupted.
-    Recovery(Result<recovery::SessionQueries, String>),
+    Recovery(Result<Option<restart_news::News>, String>),
     /// Progress on long work, for the spinner.
     Progress(String),
     /// Something went wrong beside the work itself.
     Warning(String),
+    /// The running statement's estimate changed.
+    Estimate(EstimateUpdate),
+    /// What to say about the session's last restart on first look.
+    RestartNews(Option<restart_news::News>),
 }
 
 /// Runs the shell; returns how it ended and the session in use at the end
@@ -570,6 +743,7 @@ enum Message {
 async fn repl(
     rt: &Runtime,
     options: &ShellArgs,
+    workers: Workers,
     lake: &Lakehouse,
     connection: Connection,
 ) -> (Result<()>, Connection) {
@@ -578,9 +752,11 @@ async fn repl(
     let mut shell = Shell {
         rt,
         options,
+        workers,
         lake,
         connection,
         running: Arc::new(Mutex::new(None)),
+        seen_restarts: SeenStore::beside_config(),
     };
     let guard = match TerminalGuard::enter() {
         Ok(guard) => guard,
@@ -609,9 +785,12 @@ async fn repl(
 struct Shell<'a> {
     rt: &'a Runtime,
     options: &'a ShellArgs,
+    /// For a session the shell starts in place of a stopped one.
+    workers: Workers,
     lake: &'a Lakehouse,
     connection: Connection,
     running: RunningQuery,
+    seen_restarts: SeenStore,
 }
 
 impl Shell<'_> {
@@ -623,6 +802,9 @@ impl Shell<'_> {
         let mut recovery_check = tokio::time::interval(RECOVERY_CHECK);
         recovery_check.tick().await;
         self.spawn_effect(Effect::LoadCatalog, &tx);
+        for effect in state.connected(&self.connection.state, self.connection.reused) {
+            self.spawn_effect(effect, &tx);
+        }
         loop {
             let (cols, rows) = InlineTerm::size()?;
             let width = cols as usize;
@@ -632,7 +814,7 @@ impl Shell<'_> {
                 .flat_map(|entry| render::entry_lines(&entry, width))
                 .collect();
             term.print(lines)?;
-            let height = render::live_height(state, rows.saturating_sub(1));
+            let height = render::live_height(state, width, rows.saturating_sub(1));
             term.draw(height, |frame| render::draw_live(frame, state))?;
 
             let mut effects = Vec::new();
@@ -649,6 +831,8 @@ impl Shell<'_> {
                     Message::Recovery(result) => effects.extend(state.recovery_read(result)),
                     Message::Progress(label) => state.progress(label),
                     Message::Warning(text) => state.warn(text),
+                    Message::Estimate(update) => state.estimate(update),
+                    Message::RestartNews(news) => state.restart_news(news),
                 },
                 _ = session_check.tick() => self.spawn_effect(Effect::CheckSession, &tx),
                 _ = recovery_check.tick(), if state.is_recovering() => {
@@ -688,8 +872,15 @@ impl Shell<'_> {
         match effect {
             Effect::Run(statement) => {
                 let running = self.running.clone();
+                let updates = tx.clone();
+                let estimates: EstimateSink = Arc::new(move |update| {
+                    let _ = updates.send(Message::Estimate(update));
+                });
                 tokio::spawn(async move {
-                    let done = match lake.run(&session, &warehouse, &statement, &running).await {
+                    let ran = lake
+                        .run_progressive(&session, &warehouse, &statement, &running, &estimates)
+                        .await;
+                    let done = match ran {
                         Ok(outcome) => Done::Ran(outcome),
                         Err(err) => Done::Failed {
                             statement,
@@ -738,15 +929,55 @@ impl Shell<'_> {
                 });
             }
             Effect::ReadRecovery => {
+                let store = self.seen_restarts.clone();
                 tokio::spawn(async move {
                     let result = lake
                         .session_queries(&session)
                         .await
+                        .map(|found| {
+                            restart_news::report(
+                                &store,
+                                &session,
+                                &found,
+                                true,
+                                crate::cmd::job_fix::now_ms(),
+                            )
+                        })
                         .map_err(|e| format!("{e:#}"));
                     let _ = tx.send(Message::Recovery(result));
                 });
             }
+            Effect::ReadRestartNews => {
+                let store = self.seen_restarts.clone();
+                tokio::spawn(async move {
+                    // A failed read only means nothing is said; the shell works on.
+                    let news = lake.session_queries(&session).await.ok().and_then(|found| {
+                        restart_news::report(
+                            &store,
+                            &session,
+                            &found,
+                            false,
+                            crate::cmd::job_fix::now_ms(),
+                        )
+                    });
+                    let _ = tx.send(Message::RestartNews(news));
+                });
+            }
+            Effect::DismissRestart(start_count) => {
+                let saved = self.seen_restarts.acknowledge(
+                    &session,
+                    start_count,
+                    crate::cmd::job_fix::now_ms(),
+                );
+                let text = match saved {
+                    Ok(()) => "Dismissed · this restart's list no longer shows when gz sql starts"
+                        .to_string(),
+                    Err(err) => format!("Could not save the dismissal: {err:#}"),
+                };
+                let _ = tx.send(Message::Warning(text));
+            }
             Effect::Restart => {
+                let workers = self.workers;
                 let profile = self.rt.http.resolved().profile.clone();
                 let profile_name = self.rt.http.resolved().profile_name.clone();
                 let compute = self
@@ -756,7 +987,7 @@ impl Shell<'_> {
                     .or(profile.sql_compute)
                     .or(Some(connection.compute.clone()).filter(|c| c != "?"));
                 tokio::spawn(async move {
-                    let result = restart_session(&lake, &connection, compute.as_deref())
+                    let result = restart_session(&lake, &connection, compute.as_deref(), workers)
                         .await
                         .map_err(|e| format!("{e:#}"));
                     if let Ok((session, compute)) = &result {
@@ -807,12 +1038,13 @@ async fn restart_session(
     lake: &Lakehouse,
     old: &Connection,
     compute: Option<&str>,
+    workers: Workers,
 ) -> Result<(String, Compute)> {
     // Best effort: a session that is already gone refuses the stop.
     let _ = lake.stop(&old.session).await;
     let computes = lake.computes().await?;
     let compute = choose_compute(&computes, compute, None, false)?;
-    let session = lake.start(compute.id, old.warehouse.id).await?;
+    let session = lake.start(compute.id, old.warehouse.id, workers).await?;
     Ok((session, compute))
 }
 
@@ -956,6 +1188,7 @@ mod tests {
             },
             compute: "small".into(),
             reused: false,
+            state: session::RUNNING.into(),
         }
     }
 

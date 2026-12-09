@@ -237,6 +237,15 @@ pub fn summary(page: &Page, elapsed: Option<std::time::Duration>) -> Line<'stati
     ))
 }
 
+/// Lines as plain strings, for tests across the SQL modules.
+#[cfg(test)]
+pub fn tests_text(lines: &[Line]) -> Vec<String> {
+    lines
+        .iter()
+        .map(|l| l.spans.iter().map(|s| s.content.as_ref()).collect())
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

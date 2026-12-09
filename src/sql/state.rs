@@ -16,8 +16,10 @@ use crate::sql::describe::TableDescription;
 use crate::sql::history::History;
 use crate::sql::menu::Menu;
 use crate::sql::meta::{self, Meta};
-use crate::sql::recovery::{self, SessionQueries};
+use crate::sql::progressive::{self, EstimateUpdate, EstimateView, Settled};
+use crate::sql::restart_news::News;
 use crate::sql::results::{Page, Reply};
+use crate::sql::reuse::Reuse;
 use crate::sql::save::{self, Destination, OutputTarget, Saved};
 use crate::sql::session::{self, Outcome};
 use crate::sql::statements;
@@ -53,6 +55,13 @@ const EXIT_WINDOW: Duration = Duration::from_secs(2);
 /// session_state.py:121).
 const LIVE_STATES: &[&str] = &[session::RUNNING, "Starting", session::RESTARTING];
 
+/// Said when a restart's not-restored list can be dismissed.
+const DISMISS_HINT: &str = "\\dismiss stops this list from showing when gz sql starts";
+/// Said over the exact rows of a query that showed estimates while it ran.
+const EXACT_NOTICE: &str = "Exact answer: it replaces the estimates shown while the query ran.";
+/// Said when the session came back but its report could not be read.
+const SESSION_BACK: &str = "Session restarted. It is running again.";
+
 /// What the provider answers once a session's pod is gone
 /// (groundzero-iceberg-provider-api `iceberg/lakehouse_query_client.py`).
 const UNREACHABLE: &str = "session is not reachable";
@@ -65,7 +74,11 @@ pub enum Entry {
         page: Page,
         elapsed: Option<Duration>,
         expanded: bool,
+        /// How the session answered, when it said.
+        reuse: Option<Reuse>,
     },
+    /// The last estimate of a query stopped before its exact answer.
+    Estimate(EstimateView),
     Described(TableDescription),
     Done {
         message: String,
@@ -105,6 +118,11 @@ pub enum Effect {
     CheckSession,
     /// Read what the session's restart put back and what it interrupted.
     ReadRecovery,
+    /// On first look at a reused session: read its last restart's report.
+    ReadRestartNews,
+    /// Stop showing the not-restored list of the restart with this driver
+    /// start count.
+    DismissRestart(u64),
     /// Start a new session in place of the stopped one.
     Restart,
     Cancel,
@@ -195,6 +213,10 @@ pub struct ShellState {
     pub dropped: Option<String>,
     /// The session's driver is coming back; queued statements wait.
     recovery: Option<Recovering>,
+    /// The running statement's progressive estimate.
+    pub estimate: Option<EstimateView>,
+    /// The restart whose not-restored list `\dismiss` acknowledges.
+    pending_dismissal: Option<u64>,
     exit_armed: Option<Instant>,
     pub tick: u64,
 }
@@ -226,6 +248,8 @@ impl ShellState {
             menu: None,
             dropped: None,
             recovery: None,
+            estimate: None,
+            pending_dismissal: None,
             exit_armed: None,
             tick: 0,
         }
@@ -479,6 +503,13 @@ impl ShellState {
                 self.notice("The session is running; nothing to restart");
                 Vec::new()
             }
+            Meta::Dismiss => match self.pending_dismissal.take() {
+                Some(start_count) => vec![Effect::DismissRestart(start_count)],
+                None => {
+                    self.notice("Nothing to dismiss: no restart list is waiting");
+                    Vec::new()
+                }
+            },
             Meta::Use(db) => {
                 self.notice(format!(
                     "The lakehouse doesn't support USE; qualify names instead, e.g. {db}.my_table"
@@ -561,6 +592,7 @@ impl ShellState {
                     page,
                     elapsed: None,
                     expanded: self.expanded,
+                    reuse: None,
                 });
                 return;
             }
@@ -691,15 +723,59 @@ impl ShellState {
         }
     }
 
-    /// What the restart put back and did to statements; the held queue
-    /// runs after it.
-    pub fn recovery_read(&mut self, result: Result<SessionQueries, String>) -> Vec<Effect> {
+    /// What the restart put back and did to statements (the news of the
+    /// session's report, read once it was back); the held queue runs after
+    /// it. A restart already told is not told again.
+    pub fn recovery_read(&mut self, result: Result<Option<News>, String>) -> Vec<Effect> {
         self.recovery = None;
-        // A failed read leaves only what the shell saw: the session is back.
-        let found = result.unwrap_or_default();
-        self.entries
-            .push(Entry::Info(recovery::report_lines(&found)));
+        match result {
+            Ok(news) => self.restart_news(news),
+            // A failed read leaves only what the shell saw: the session is back.
+            Err(_) => self
+                .entries
+                .push(Entry::Info(vec![SESSION_BACK.to_string()])),
+        }
         self.start_next()
+    }
+
+    /// Where the session stood when the shell connected: a restarting one
+    /// holds statements until it is back; a reused running one is asked
+    /// about its last restart, as the web editor does on first load.
+    pub fn connected(&mut self, state: &str, reused: bool) -> Vec<Effect> {
+        if state == session::RESTARTING {
+            return self.session_state_is(state.to_string());
+        }
+        if reused && state == session::RUNNING {
+            return vec![Effect::ReadRestartNews];
+        }
+        Vec::new()
+    }
+
+    /// Prints a restart report, and offers `\dismiss` for a list that
+    /// stays until dismissed.
+    pub fn restart_news(&mut self, news: Option<News>) {
+        let Some(news) = news else { return };
+        self.entries.push(Entry::Info(news.lines));
+        if let Some(start_count) = news.pending_dismissal {
+            self.pending_dismissal = Some(start_count);
+            self.notice(DISMISS_HINT);
+        }
+    }
+
+    /// The running statement's estimate changed.
+    pub fn estimate(&mut self, update: EstimateUpdate) {
+        match update {
+            EstimateUpdate::View(view) => self.estimate = view,
+            EstimateUpdate::Unreadable => {
+                self.estimate = None;
+                self.notice(progressive::UNREADABLE_MESSAGE);
+            }
+        }
+    }
+
+    /// The estimate once the statement ended `how`; the running one is gone.
+    fn settle_estimate(&mut self, how: Settled) -> Option<EstimateView> {
+        self.estimate.take().and_then(|view| view.settled(how))
     }
 
     fn session_dropped(&mut self, why: String) {
@@ -775,6 +851,7 @@ impl ShellState {
                     page,
                     elapsed: None,
                     expanded: self.expanded,
+                    reuse: None,
                 });
             }
             Done::Paged(Err(message)) | Done::Saved(Err(message)) => {
@@ -804,6 +881,9 @@ impl ShellState {
 
     fn ran(&mut self, outcome: Outcome) -> Vec<Effect> {
         let elapsed = self.timing.then_some(outcome.elapsed);
+        if self.settle_estimate(Settled::Succeeded).is_some() {
+            self.notice(EXACT_NOTICE);
+        }
         let page = match outcome.reply {
             Reply::Rows(page) => page,
             Reply::Done(message) => {
@@ -822,6 +902,7 @@ impl ShellState {
                 page: page.clone(),
                 elapsed,
                 expanded: self.expanded,
+                reuse: outcome.reuse.clone(),
             },
         };
         self.entries.push(entry);
@@ -838,12 +919,29 @@ impl ShellState {
 
     fn failed(&mut self, statement: String, error: &str) -> Vec<Effect> {
         if session::is_restarting_refusal(error) {
+            self.estimate = None;
             return self.refused_while_restarting(statement);
         }
-        self.entries.push(Entry::Error {
-            message: readable_error(error),
-            statement: Some(statement),
-        });
+        let is_cancelled = error.contains(session::CANCELLED);
+        let how = if is_cancelled {
+            Settled::Cancelled
+        } else {
+            Settled::Failed
+        };
+        match self.settle_estimate(how) {
+            // The stop keeps the last estimate, marked, in place of an error.
+            Some(stopped) if is_cancelled => {
+                let message = stopped.stopped_message();
+                self.entries.push(Entry::Estimate(stopped));
+                if let Some(message) = message {
+                    self.notice(message);
+                }
+            }
+            _ => self.entries.push(Entry::Error {
+                message: readable_error(error),
+                statement: Some(statement),
+            }),
+        }
         let skipped = self.queue.len();
         self.queue.clear();
         if skipped > 0 {
@@ -912,6 +1010,7 @@ impl ShellState {
 mod tests {
     use super::*;
     use crate::sql::catalog::tests::sample;
+    use crate::sql::recovery::SessionQueries;
     use crate::sql::save::FileFormat;
     use serde_json::json;
 
@@ -940,6 +1039,7 @@ mod tests {
                 &json!({"data": [{"a": 1}], "pageNumber": 1, "hasMore": has_more}),
             )),
             elapsed: Duration::from_millis(5),
+            reuse: None,
         }
     }
 
@@ -1042,6 +1142,7 @@ mod tests {
             query_id: Some("q".into()),
             reply: Reply::Rows(page),
             elapsed: Duration::ZERO,
+            reuse: None,
         }));
         assert!(matches!(s.entries.last(), Some(Entry::Described(d)) if d.columns.len() == 1));
 
@@ -1178,6 +1279,92 @@ mod tests {
         assert!(s.finish(Done::Ran(rows_outcome(false))).is_empty());
     }
 
+    fn estimating() -> ShellState {
+        let mut s = state();
+        s.submit("select region, sum(revenue) from orders group by 1;");
+        s.estimate(EstimateUpdate::View(Some(
+            crate::sql::progressive::tests::sample_view(),
+        )));
+        s
+    }
+
+    #[test]
+    fn the_exact_rows_replace_a_running_estimate_and_say_so() {
+        let mut s = estimating();
+        assert!(s.estimate.is_some());
+        s.finish(Done::Ran(rows_outcome(false)));
+        assert!(s.estimate.is_none());
+        assert!(s
+            .entries
+            .iter()
+            .any(|e| matches!(e, Entry::Notice(text) if text == EXACT_NOTICE)));
+        assert!(matches!(s.entries.last(), Some(Entry::Rows { .. })));
+    }
+
+    #[test]
+    fn a_stop_keeps_the_last_estimate_marked_instead_of_an_error() {
+        let mut s = estimating();
+        s.finish(Done::Failed {
+            statement: "select 1".into(),
+            error: format!("{}: by you", session::CANCELLED),
+        });
+        assert!(s.entries.iter().any(
+            |e| matches!(e, Entry::Estimate(view) if view.phase == progressive::ViewPhase::Stopped)
+        ));
+        assert!(last_notice(&s).starts_with("Query stopped. An estimate from 12% of the data"));
+        assert!(!s.entries.iter().any(|e| matches!(e, Entry::Error { .. })));
+    }
+
+    #[test]
+    fn a_failure_while_estimating_drops_the_estimate_and_shows_the_error() {
+        let mut s = estimating();
+        s.finish(Done::Failed {
+            statement: "select 1".into(),
+            error: "Table or view not found".into(),
+        });
+        assert!(s.estimate.is_none());
+        assert!(!s.entries.iter().any(|e| matches!(e, Entry::Estimate(_))));
+        assert!(s.entries.iter().any(|e| matches!(e, Entry::Error { .. })));
+    }
+
+    #[test]
+    fn rows_keep_the_reuse_the_session_reported() {
+        let mut s = state();
+        s.submit("select 1;");
+        let mut outcome = rows_outcome(false);
+        outcome.reuse = crate::sql::reuse::parse(&json!({"reuse": {"kind": "same"}}));
+        s.finish(Done::Ran(outcome));
+        assert!(matches!(
+            s.entries.last(),
+            Some(Entry::Rows { reuse: Some(_), .. })
+        ));
+    }
+
+    #[test]
+    fn a_reused_running_session_is_asked_about_its_last_restart() {
+        assert_eq!(
+            state().connected("Running", true),
+            vec![Effect::ReadRestartNews]
+        );
+        assert!(
+            state().connected("Running", false).is_empty(),
+            "a new session never restarted"
+        );
+    }
+
+    #[test]
+    fn a_restart_list_waits_for_dismiss() {
+        let mut s = state();
+        s.restart_news(Some(News {
+            lines: vec!["The session restarted 3 min ago.".into()],
+            pending_dismissal: Some(4),
+        }));
+        assert!(last_notice(&s).contains("\\dismiss"));
+        assert_eq!(s.submit("\\dismiss"), vec![Effect::DismissRestart(4)]);
+        assert!(s.submit("\\dismiss").is_empty());
+        assert!(last_notice(&s).starts_with("Nothing to dismiss"));
+    }
+
     #[test]
     fn a_stopped_session_offers_a_restart() {
         let mut s = state();
@@ -1221,6 +1408,11 @@ mod tests {
 
     const RESTART_REFUSAL: &str = "POST https://x/lakehouse/submitquery → HTTP 503 Service Unavailable (retry after 5s): The lakehouse session is restarting. Try again in a few seconds.";
 
+    /// What the driver reads once a session it watched restart is back.
+    fn came_back(found: SessionQueries) -> Result<Option<News>, String> {
+        Ok(crate::sql::restart_news::told(&found, true, None, 0))
+    }
+
     #[test]
     fn a_restarting_session_keeps_the_queue_and_is_not_offered_a_restart() {
         let mut s = state();
@@ -1239,7 +1431,7 @@ mod tests {
             s.submit("select 3;").is_empty(),
             "held until the report is read"
         );
-        let effects = s.recovery_read(Ok(SessionQueries::default()));
+        let effects = s.recovery_read(came_back(SessionQueries::default()));
         assert_eq!(effects, vec![Effect::Run("select 1".into())]);
         assert!(s.entries.iter().any(
             |e| matches!(e, Entry::Info(lines) if lines[0] == "Session restarted. It is running again.")
@@ -1276,7 +1468,7 @@ mod tests {
             "recovery": {"driverStartCount": 2, "restored": {"setting": 2}, "notRestored": []}
         }));
         assert_eq!(
-            s.recovery_read(Ok(found)),
+            s.recovery_read(came_back(found)),
             vec![Effect::Run("select 1".into())]
         );
         let report = s

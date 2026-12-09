@@ -28,6 +28,9 @@ pub enum Meta {
     Refresh,
     /// `\restart`: start a new session after the old one stopped.
     Restart,
+    /// `\dismiss`: stop showing what the session's last restart could not
+    /// put back.
+    Dismiss,
     Quit,
     Help,
 }
@@ -46,6 +49,7 @@ pub const COMMANDS: &[&str] = &[
     "\\more",
     "\\refresh",
     "\\restart",
+    "\\dismiss",
     "\\q",
     "\\help",
     "\\h",
@@ -75,6 +79,7 @@ pub const HELP: &[&str] = &[
     "\\o off            stop saving          \\save <file>    save the last result",
     "\\more             next page (or space) \\refresh        reload names for tab completion",
     "\\use <db>         how to query a db    \\restart        start a new session",
+    "\\dismiss          hide the list of what the session's last restart could not put back",
     "\\q                quit (stops the session)            \\help (\\h, \\?)  this help",
     "esc / ctrl+c cancels a running query  ·  ctrl+d quits",
 ];
@@ -108,6 +113,7 @@ pub fn parse(input: &str) -> Result<Meta, String> {
         "\\more" | "\\n" => Ok(Meta::More),
         "\\refresh" => Ok(Meta::Refresh),
         "\\restart" => Ok(Meta::Restart),
+        "\\dismiss" => Ok(Meta::Dismiss),
         "\\q" | "\\quit" | "\\exit" => Ok(Meta::Quit),
         "\\help" | "\\h" | "\\?" => Ok(Meta::Help),
         other => Err(format!("Unknown command {other} · \\help lists them")),

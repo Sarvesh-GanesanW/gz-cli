@@ -57,6 +57,11 @@ pub enum Fate {
 /// What the driver put back when it last restarted.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Recovery {
+    /// How many times the session's driver has started; each restart adds
+    /// one, so it names the restart a report is about.
+    pub driver_start_count: u64,
+    /// When the driver came back (epoch ms), if the report says.
+    pub recovered_at_ms: Option<i64>,
     /// Kinds put back and how many of each, in the report's order.
     pub restored: Vec<(String, u64)>,
     pub not_restored: Vec<NotRestored>,
@@ -133,6 +138,8 @@ fn parse_recovery(recovery: &Value) -> Recovery {
         })
         .collect();
     Recovery {
+        driver_start_count: recovery["driverStartCount"].as_u64().unwrap_or(0),
+        recovered_at_ms: crate::tui::format::epoch_ms(&recovery["recoveredAt"]),
         restored,
         not_restored,
     }
@@ -155,7 +162,7 @@ pub fn report_lines(found: &SessionQueries) -> Vec<String> {
     lines
 }
 
-fn headline(recovery: Option<&Recovery>) -> String {
+pub(crate) fn headline(recovery: Option<&Recovery>) -> String {
     let Some(recovery) = recovery else {
         return SESSION_BACK.to_string();
     };
@@ -175,7 +182,7 @@ fn headline(recovery: Option<&Recovery>) -> String {
     }
 }
 
-fn not_restored_lines(items: &[NotRestored]) -> Vec<String> {
+pub(crate) fn not_restored_lines(items: &[NotRestored]) -> Vec<String> {
     if items.is_empty() {
         return Vec::new();
     }

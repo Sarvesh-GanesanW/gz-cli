@@ -82,12 +82,17 @@ pub async fn warehouse(rt: &Runtime, action: &WarehouseAction) -> Result<()> {
 pub async fn sql(rt: &Runtime, action: &SqlAction, scan: &ScanArgs) -> Result<()> {
     let max_scan = scan.max_scan.as_deref();
     match action {
-        SqlAction::Shell(options) => {
-            crate::sql::run(rt, options, crate::sql::Source::Interactive, None).await
+        SqlAction::Shell { shell, workers } => {
+            let source = crate::sql::Source::Interactive;
+            crate::sql::run_with_workers(rt, shell, workers, source, None).await
         }
-        SqlAction::RunFile { file, shell } => {
+        SqlAction::RunFile {
+            file,
+            shell,
+            workers,
+        } => {
             let source = crate::sql::Source::File(std::path::PathBuf::from(file));
-            crate::sql::run(rt, shell, source, max_scan).await
+            crate::sql::run_with_workers(rt, shell, workers, source, max_scan).await
         }
         SqlAction::Run { sql, wait, body } => {
             let mut extra = json!({"waitForOutput": wait});
@@ -225,9 +230,21 @@ pub async fn sql(rt: &Runtime, action: &SqlAction, scan: &ScanArgs) -> Result<()
             )
             .await
         }
-        SqlAction::StartSession { body } => {
-            rt.call(SVC, Method::POST, "/lakehouse/startsession", body, None)
-                .await
+        SqlAction::StartSession {
+            warehouse,
+            compute,
+            min_workers,
+            max_workers,
+            data,
+        } => {
+            let start = crate::cmd::sql_session::StartFlags {
+                warehouse: warehouse.as_deref(),
+                compute: compute.as_deref(),
+                min_workers: *min_workers,
+                max_workers: *max_workers,
+                data: data.as_deref(),
+            };
+            crate::cmd::sql_session::start_session(rt, &start).await
         }
         SqlAction::Stop { session } => stop_kept_session(rt, session.as_deref()).await,
         SqlAction::StopSession { body } => {
@@ -259,6 +276,21 @@ pub async fn sql(rt: &Runtime, action: &SqlAction, scan: &ScanArgs) -> Result<()
             estimate_scan(rt, &read_text_arg(sql)?, warehouse.as_deref()).await
         }
         SqlAction::MaxScan { size } => max_scan_setting(rt, size.as_deref()),
+        SqlAction::History {
+            warehouse,
+            page_size,
+            cursor,
+            lookback_days,
+            user,
+        } => {
+            let request = crate::sql::query_history::HistoryRequest {
+                limit: *page_size,
+                cursor: cursor.clone(),
+                lookback_days: *lookback_days,
+                user: user.clone(),
+            };
+            crate::cmd::sql_history::history(rt, warehouse, &request).await
+        }
     }
 }
 

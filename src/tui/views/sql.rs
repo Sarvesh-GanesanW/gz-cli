@@ -4,12 +4,18 @@
 //! it is an explicit step: pick a compute, press Enter, watch it start. A
 //! running session the profile remembers for the warehouse is reused, and a
 //! new one is remembered, so `gz sql` and the TUI share it.
+//!
+//! Like the web editor, a run shows the session's progressive estimate
+//! while it runs, says when an answer was reused, reports the session's
+//! last restart when the view first shows it (or watched it come back),
+//! and lists your recent statements (`h`).
 
 use std::sync::{Arc, Mutex};
 
 use crossterm::event::{KeyCode, KeyEvent};
 use ratatui::{
     layout::{Alignment, Rect},
+    style::Modifier,
     text::{Line, Span},
     widgets::{Block, BorderType, Borders, Padding, Paragraph, Wrap},
     Frame,
@@ -18,12 +24,22 @@ use serde_json::{json, Value};
 
 use super::{Ctx, Handled, RenderCtx, View};
 use crate::http::ApiClient;
+use crate::sql::progressive::{self, EstimateSink, EstimateUpdate, EstimateView, Settled};
+use crate::sql::query_history::{self, HistoryRequest, HistoryRow};
+use crate::sql::restart_news::{self, News, SeenStore};
 use crate::sql::results::{self, Page, Reply};
+use crate::sql::reuse::{self, Reuse};
 use crate::sql::session::{self, pick_warehouse, Compute, Lakehouse, RunningQuery};
+use crate::sql::workers::Workers;
 use crate::tui::app::Tone;
 use crate::tui::help::HelpSection;
 use crate::tui::theme;
 use crate::tui::ui::widgets::render_scrollbar;
+
+/// Estimate rows shown while a query runs.
+const ESTIMATE_ROWS: usize = 20;
+/// Statements per history page, as the web's history dialog reads them.
+const HISTORY_PAGE: u32 = 50;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Step {
@@ -41,8 +57,48 @@ enum Step {
 /// What the last statement produced.
 #[derive(Debug, Clone, PartialEq)]
 enum Output {
-    Rows(Page, f64),
+    Rows {
+        page: Page,
+        seconds: f64,
+        reuse: Option<Reuse>,
+        /// Estimates were on show while it ran; these rows replace them.
+        is_exact: bool,
+    },
     Message(String),
+    /// Stopped while estimates were on show: the last one, marked.
+    Stopped(EstimateView),
+}
+
+/// The running query's estimate, written by its task and read on draw.
+#[derive(Debug, Default)]
+struct LiveEstimate {
+    view: Option<EstimateView>,
+    is_unreadable: bool,
+}
+
+impl LiveEstimate {
+    fn apply(&mut self, update: EstimateUpdate) {
+        match update {
+            EstimateUpdate::View(view) => self.view = view,
+            EstimateUpdate::Unreadable => {
+                self.view = None;
+                self.is_unreadable = true;
+            }
+        }
+    }
+}
+
+/// Your recent statements on the warehouse (`h`).
+#[derive(Debug, Default)]
+struct HistoryPanel {
+    rows: Vec<HistoryRow>,
+    heading: String,
+    empty: String,
+    next_cursor: Option<String>,
+    selected: usize,
+    /// The page being read.
+    loading: Option<u64>,
+    error: Option<String>,
 }
 
 pub struct SqlView {
@@ -61,6 +117,12 @@ pub struct SqlView {
     /// When the current step started (epoch ms), for the elapsed time.
     since_ms: i64,
     running: RunningQuery,
+    live: Arc<Mutex<LiveEstimate>>,
+    /// What the session's last restart put back, and did not.
+    restart_lines: Vec<String>,
+    /// The restart whose list `d` dismisses.
+    pending_dismissal: Option<u64>,
+    history: Option<HistoryPanel>,
     scroll: usize,
     viewport: usize,
     line_count: usize,
@@ -85,6 +147,10 @@ impl SqlView {
             output: None,
             since_ms: 0,
             running: Arc::new(Mutex::new(None)),
+            live: Arc::new(Mutex::new(LiveEstimate::default())),
+            restart_lines: Vec::new(),
+            pending_dismissal: None,
+            history: None,
             scroll: 0,
             viewport: 1,
             line_count: 0,
@@ -96,7 +162,11 @@ impl SqlView {
         let warehouse = self.warehouse.clone();
         let id = ctx.run_task("prepare a lakehouse session", move |client: ApiClient| {
             let warehouse = warehouse.clone();
-            async move { prepare(client, &warehouse).await.map_err(failure) }
+            async move {
+                prepare(client, &warehouse, &SeenStore::beside_config())
+                    .await
+                    .map_err(failure)
+            }
         });
         self.step = Step::Preparing(id);
     }
@@ -128,24 +198,23 @@ impl SqlView {
         if statement.is_empty() {
             return ctx.toast(Tone::Info, "Type a query first (e to edit)");
         }
-        let warehouse = self.warehouse.clone();
-        let running = self.running.clone();
+        if let Ok(mut live) = self.live.lock() {
+            *live = LiveEstimate::default();
+        }
+        let run = RunTask {
+            session,
+            warehouse: self.warehouse.clone(),
+            statement,
+            running: self.running.clone(),
+            live: self.live.clone(),
+            came_back: self.is_restarting,
+        };
         let id = ctx.run_task("run a lakehouse query", move |client: ApiClient| {
-            let (session, warehouse, statement, running) = (
-                session.clone(),
-                warehouse.clone(),
-                statement.clone(),
-                running.clone(),
-            );
-            async move {
-                let outcome = Lakehouse::new(client)
-                    .run_through_restart(&session, &warehouse, &statement, &running)
-                    .await
-                    .map_err(failure)?;
-                Ok(outcome_json(&outcome.reply, outcome.elapsed.as_secs_f64()))
-            }
+            let run = run.clone();
+            async move { run.go(client).await }
         });
         self.editing = false;
+        self.history = None;
         self.since_ms = ctx.now.epoch_ms;
         self.scroll = 0;
         self.step = Step::Running(id);
@@ -170,6 +239,73 @@ impl SqlView {
         ctx.toast(Tone::Info, "Cancelling…");
     }
 
+    /// Reads a page of your statements on the warehouse; `cursor` reads
+    /// the page after the one on show.
+    fn read_history(&mut self, ctx: &mut Ctx, cursor: Option<String>) {
+        let warehouse = self.warehouse.clone();
+        let request = HistoryRequest {
+            limit: Some(HISTORY_PAGE),
+            cursor: cursor.clone(),
+            ..HistoryRequest::default()
+        };
+        let id = ctx.run_task("read query history", move |client: ApiClient| {
+            let (warehouse, request) = (warehouse.clone(), request.clone());
+            async move {
+                query_history::fetch(&client, &warehouse, &request)
+                    .await
+                    .map_err(failure)
+            }
+        });
+        let panel = match (self.history.take(), cursor) {
+            (Some(panel), Some(_)) => panel,
+            _ => HistoryPanel::default(),
+        };
+        self.history = Some(HistoryPanel {
+            loading: Some(id),
+            error: None,
+            ..panel
+        });
+    }
+
+    fn history_read(&mut self, result: Result<Value, String>) {
+        let Some(panel) = self.history.as_mut() else {
+            return;
+        };
+        panel.loading = None;
+        match result {
+            Ok(page) => {
+                panel.rows.extend(query_history::rows(&page));
+                panel.next_cursor = page["nextCursor"]
+                    .as_str()
+                    .filter(|c| !c.is_empty())
+                    .map(str::to_string);
+                panel.heading = history_heading(&self.warehouse, &page);
+                panel.empty = query_history::empty_message(&page);
+            }
+            Err(err) => panel.error = Some(err),
+        }
+    }
+
+    /// Stops showing the not-restored list of the session's last restart.
+    fn dismiss_restart(&mut self, ctx: &mut Ctx) {
+        let (Some(start_count), Some(session)) = (self.pending_dismissal, self.session.clone())
+        else {
+            return ctx.toast(Tone::Info, "Nothing to dismiss");
+        };
+        ctx.run_task("dismiss a restart report", move |_client: ApiClient| {
+            let session = session.clone();
+            async move {
+                let now = crate::cmd::job_fix::now_ms();
+                SeenStore::beside_config()
+                    .acknowledge(&session, start_count, now)
+                    .map_err(failure)?;
+                Ok(json!({"message": "Dismissed"}))
+            }
+        });
+        self.pending_dismissal = None;
+        self.restart_lines.clear();
+    }
+
     fn prepared(&mut self, answer: &Value) {
         self.warehouse_id = answer["warehouseId"].as_i64();
         self.computes = answer["computes"]
@@ -186,11 +322,52 @@ impl SqlView {
             .collect();
         self.session = answer["session"].as_str().map(str::to_string);
         self.is_restarting = answer["sessionStatus"].as_str() == Some(session::RESTARTING);
+        self.restart_news(&answer["restartNews"]);
         self.step = if self.session.is_some() {
             Step::Ready
         } else {
             Step::Choose
         };
+    }
+
+    fn restart_news(&mut self, news: &Value) {
+        let Some(lines) = news["lines"].as_array() else {
+            return;
+        };
+        self.restart_lines = lines
+            .iter()
+            .filter_map(|line| line.as_str().map(str::to_string))
+            .collect();
+        self.pending_dismissal = news["pendingDismissal"].as_u64();
+    }
+
+    /// The run's answer, with the estimate it showed settled.
+    fn ran(&mut self, answer: &Value) {
+        let estimate = self.take_estimate();
+        let is_exact = estimate
+            .and_then(|view| view.settled(Settled::Succeeded))
+            .is_some();
+        self.output = Some(output_of(answer, is_exact));
+        self.restart_news(&answer["restartNews"]);
+        self.is_restarting = false;
+        self.step = Step::Ready;
+    }
+
+    /// A failed run; a stop keeps the estimate it showed, marked.
+    fn run_failed(&mut self, err: String) {
+        let estimate = self.take_estimate();
+        if err.contains(session::CANCELLED) {
+            if let Some(stopped) = estimate.and_then(|view| view.settled(Settled::Cancelled)) {
+                self.output = Some(Output::Stopped(stopped));
+                self.step = Step::Ready;
+                return;
+            }
+        }
+        self.step = Step::Failed(err);
+    }
+
+    fn take_estimate(&self) -> Option<EstimateView> {
+        self.live.lock().ok().and_then(|mut live| live.view.take())
     }
 
     fn lines(&self, ui: RenderCtx, width: usize) -> Vec<Line<'static>> {
@@ -208,9 +385,10 @@ impl SqlView {
                     format!("{spinner} Starting a lakehouse session… {elapsed}s"),
                     theme::badge(theme::BadgeTone::Info),
                 )));
-                lines.push(muted(
-                    "Spark pods usually take a minute or two. The session is kept for gz sql and later previews.",
-                ));
+                lines.push(muted(format!(
+                    "Spark pods usually take a minute or two. The session ({}) is kept for gz sql and later previews.",
+                    Workers::default().label()
+                )));
             }
             Step::Running(_) if self.is_restarting => lines.push(Line::from(Span::styled(
                 format!(
@@ -218,10 +396,13 @@ impl SqlView {
                 ),
                 theme::badge(theme::BadgeTone::Warn),
             ))),
-            Step::Running(_) => lines.push(Line::from(Span::styled(
-                format!("{spinner} Running… {elapsed}s · x to cancel"),
-                theme::badge(theme::BadgeTone::Info),
-            ))),
+            Step::Running(_) => {
+                lines.push(Line::from(Span::styled(
+                    format!("{spinner} Running… {elapsed}s · x to cancel"),
+                    theme::badge(theme::BadgeTone::Info),
+                )));
+                lines.extend(self.live_estimate_lines(width));
+            }
             Step::Failed(err) => {
                 lines.push(Line::from(Span::styled(
                     err.clone(),
@@ -234,24 +415,87 @@ impl SqlView {
             Step::Ready => {
                 let session = self.session.as_deref().unwrap_or("?");
                 lines.push(muted(format!(
-                    "Session {session} is running · ⏎ run · e edit"
+                    "Session {session} is running · ⏎ run · e edit · h history"
                 )));
             }
         }
-        match &self.output {
-            Some(Output::Rows(page, seconds)) => {
-                lines.push(Line::from(""));
+        lines.extend(self.restart_report_lines());
+        match &self.history {
+            Some(panel) => lines.extend(history_lines(panel, spinner)),
+            None => lines.extend(self.output_lines(width)),
+        }
+        lines
+    }
+
+    fn live_estimate_lines(&self, width: usize) -> Vec<Line<'static>> {
+        let Ok(live) = self.live.lock() else {
+            return Vec::new();
+        };
+        if live.is_unreadable {
+            return vec![muted(progressive::UNREADABLE_MESSAGE)];
+        }
+        let Some(view) = &live.view else {
+            return Vec::new();
+        };
+        let mut lines = vec![Line::from("")];
+        lines.extend(view.lines(width, ESTIMATE_ROWS));
+        lines
+    }
+
+    fn restart_report_lines(&self) -> Vec<Line<'static>> {
+        if self.restart_lines.is_empty() {
+            return Vec::new();
+        }
+        let mut lines = vec![Line::from("")];
+        lines.extend(self.restart_lines.iter().map(|line| {
+            Line::from(Span::styled(
+                line.clone(),
+                theme::badge(theme::BadgeTone::Warn),
+            ))
+        }));
+        if self.pending_dismissal.is_some() {
+            lines.push(muted("d dismisses this list"));
+        }
+        lines
+    }
+
+    fn output_lines(&self, width: usize) -> Vec<Line<'static>> {
+        let Some(output) = &self.output else {
+            return Vec::new();
+        };
+        let mut lines = vec![Line::from("")];
+        match output {
+            Output::Rows {
+                page,
+                seconds,
+                reuse,
+                is_exact,
+            } => {
+                if *is_exact {
+                    lines.push(Line::from(Span::styled(
+                        "Exact: these rows replace the estimates shown while it ran",
+                        theme::badge(theme::BadgeTone::Good),
+                    )));
+                }
                 lines.push(results::summary(
                     page,
                     Some(std::time::Duration::from_secs_f64(*seconds)),
                 ));
+                if let Some(chip) = reuse.as_ref().and_then(Reuse::chip) {
+                    lines.push(Line::from(vec![
+                        Span::styled(chip.label, theme::badge(theme::BadgeTone::Good)),
+                        Span::styled(format!("  {}", chip.meaning), theme::muted()),
+                    ]));
+                }
                 lines.extend(results::render(page, width, false));
             }
-            Some(Output::Message(text)) => {
-                lines.push(Line::from(""));
-                lines.push(Line::from(text.clone()));
+            Output::Message(text) => lines.push(Line::from(text.clone())),
+            Output::Stopped(view) => {
+                lines.extend(view.lines(width, usize::MAX));
+                if let Some(message) = view.stopped_message() {
+                    lines.push(muted(message));
+                }
             }
-            None => {}
         }
         lines
     }
@@ -312,18 +556,212 @@ impl SqlView {
         }
     }
 
+    /// Keys while the history list is open.
+    fn on_history_key(&mut self, key: KeyEvent, ctx: &mut Ctx) -> Handled {
+        let Some(panel) = self.history.as_mut() else {
+            return Handled::No;
+        };
+        let last = panel.rows.len().saturating_sub(1);
+        match key.code {
+            KeyCode::Up | KeyCode::Char('k') => panel.selected = panel.selected.saturating_sub(1),
+            KeyCode::Down | KeyCode::Char('j') => panel.selected = (panel.selected + 1).min(last),
+            KeyCode::Enter => {
+                let Some(row) = panel.rows.get(panel.selected) else {
+                    return Handled::Yes;
+                };
+                self.query = row
+                    .statement
+                    .split_whitespace()
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                self.history = None;
+                ctx.toast(Tone::Info, "The statement is in the query · ⏎ runs it");
+            }
+            KeyCode::Char('m') if panel.loading.is_none() => match panel.next_cursor.clone() {
+                Some(cursor) => self.read_history(ctx, Some(cursor)),
+                None => ctx.toast(Tone::Info, "No older statements"),
+            },
+            KeyCode::Char('y') => {
+                if let Some(row) = panel.rows.get(panel.selected) {
+                    ctx.copy(row.statement.clone(), "statement");
+                }
+            }
+            KeyCode::Esc | KeyCode::Char('h') => self.history = None,
+            _ => return Handled::No,
+        }
+        Handled::Yes
+    }
+
     fn scroll_by(&mut self, delta: isize) {
         let max = self.line_count.saturating_sub(self.viewport) as isize;
         self.scroll = (self.scroll as isize + delta).clamp(0, max.max(0)) as usize;
     }
+
+    /// Keeps the selected history row on screen.
+    fn follow_selection(&mut self, lines_before: usize) {
+        let Some(panel) = &self.history else { return };
+        let at = lines_before + HISTORY_HEAD_LINES + panel.selected;
+        if at < self.scroll {
+            self.scroll = at;
+        } else if at >= self.scroll + self.viewport {
+            self.scroll = at + 1 - self.viewport;
+        }
+    }
+
+    /// Lines drawn above the history list.
+    fn lines_before_history(&self, ui: RenderCtx, width: usize) -> usize {
+        let mut without = self.lines(ui, width).len();
+        if let Some(panel) = &self.history {
+            without -= history_lines(panel, "").len();
+        }
+        without
+    }
+}
+
+/// Lines of the history panel before its first row: blank, heading.
+const HISTORY_HEAD_LINES: usize = 2;
+
+fn history_lines(panel: &HistoryPanel, spinner: &str) -> Vec<Line<'static>> {
+    let heading = if panel.heading.is_empty() {
+        "Your statements, newest first".to_string()
+    } else {
+        panel.heading.clone()
+    };
+    let mut lines = vec![
+        Line::from(""),
+        Line::from(Span::styled(heading, theme::title())),
+    ];
+    if let Some(error) = &panel.error {
+        lines.push(Line::from(Span::styled(
+            format!("History could not load: {error}"),
+            theme::badge(theme::BadgeTone::Bad),
+        )));
+    }
+    if panel.rows.is_empty() {
+        let text = if panel.loading.is_some() {
+            format!("{spinner} Reading your query history…")
+        } else if panel.error.is_some() {
+            "h tries again · esc closes".to_string()
+        } else {
+            panel.empty.clone()
+        };
+        lines.push(muted(text));
+        return lines;
+    }
+    for (index, row) in panel.rows.iter().enumerate() {
+        lines.push(history_row_line(row, index == panel.selected));
+    }
+    let footer = match (&panel.loading, &panel.next_cursor) {
+        (Some(_), _) => format!("{spinner} Reading older statements…"),
+        (None, Some(_)) => {
+            "⏎ puts the statement in the query · m older statements · esc closes".to_string()
+        }
+        (None, None) => "⏎ puts the statement in the query · esc closes".to_string(),
+    };
+    lines.push(muted(footer));
+    lines
+}
+
+fn history_row_line(row: &HistoryRow, is_selected: bool) -> Line<'static> {
+    let table = query_history::table_row(row);
+    let cell = |key: &str| table[key].as_str().unwrap_or_default().to_string();
+    let marker = if is_selected { "▶ " } else { "  " };
+    let status_tone = match row.status.as_str() {
+        "Succeeded" => theme::BadgeTone::Good,
+        "Failed" => theme::BadgeTone::Bad,
+        "Running" => theme::BadgeTone::Info,
+        _ => theme::BadgeTone::Warn,
+    };
+    let line = Line::from(vec![
+        Span::styled(format!("{marker}{:<19}  ", cell("ran")), theme::muted()),
+        Span::styled(format!("{:<9}", cell("status")), theme::badge(status_tone)),
+        Span::styled(
+            format!("  {:>8}  {:>9} rows  ", cell("took"), cell("rows")),
+            theme::muted(),
+        ),
+        Span::raw(cell("statement")),
+    ]);
+    if is_selected {
+        line.patch_style(theme::selected_row().add_modifier(Modifier::BOLD))
+    } else {
+        line
+    }
+}
+
+fn history_heading(warehouse: &str, page: &Value) -> String {
+    let span = match page["lookbackDays"].as_u64() {
+        Some(0) => "all time".to_string(),
+        Some(1) => "last day".to_string(),
+        Some(days) => format!("last {days} days"),
+        None => format!("last {} days", query_history::DEFAULT_LOOKBACK_DAYS),
+    };
+    format!("Your statements on {warehouse}, newest first · {span}")
 }
 
 fn muted(text: impl Into<String>) -> Line<'static> {
     Line::from(Span::styled(text.into(), theme::muted()))
 }
 
-/// The answer of the prepare task: warehouse id, reusable session, computes.
-async fn prepare(client: ApiClient, warehouse: &str) -> anyhow::Result<Value> {
+/// A run, as its task carries it.
+#[derive(Clone)]
+struct RunTask {
+    session: String,
+    warehouse: String,
+    statement: String,
+    running: RunningQuery,
+    live: Arc<Mutex<LiveEstimate>>,
+    /// The view watched the session restart; once the run is through, its
+    /// report is read.
+    came_back: bool,
+}
+
+impl RunTask {
+    async fn go(self, client: ApiClient) -> Result<Value, String> {
+        let lake = Lakehouse::new(client);
+        let live = self.live.clone();
+        let estimates: EstimateSink = Arc::new(move |update| {
+            if let Ok(mut live) = live.lock() {
+                live.apply(update);
+            }
+        });
+        let outcome = lake
+            .run_through_restart(
+                &self.session,
+                &self.warehouse,
+                &self.statement,
+                &self.running,
+                Some(&estimates),
+            )
+            .await
+            .map_err(failure)?;
+        let mut answer = outcome_json(
+            &outcome.reply,
+            outcome.elapsed.as_secs_f64(),
+            outcome.reuse.as_ref(),
+        );
+        if self.came_back {
+            // A failed read leaves the report out; the rows still show.
+            if let Ok(found) = lake.session_queries(&self.session).await {
+                let store = SeenStore::beside_config();
+                let now = crate::cmd::job_fix::now_ms();
+                let news = restart_news::report(&store, &self.session, &found, true, now);
+                answer["restartNews"] = news_json(news.as_ref());
+            }
+        }
+        Ok(answer)
+    }
+}
+
+fn news_json(news: Option<&News>) -> Value {
+    match news {
+        Some(news) => json!({"lines": news.lines, "pendingDismissal": news.pending_dismissal}),
+        None => Value::Null,
+    }
+}
+
+/// The answer of the prepare task: warehouse id, reusable session, computes,
+/// and what is news of the session's last restart.
+async fn prepare(client: ApiClient, warehouse: &str, seen: &SeenStore) -> anyhow::Result<Value> {
     let lake = Lakehouse::new(client.clone());
     let warehouses = lake.warehouses().await?;
     let found = pick_warehouse(&warehouses, warehouse).ok_or_else(|| {
@@ -340,6 +778,14 @@ async fn prepare(client: ApiClient, warehouse: &str) -> anyhow::Result<Value> {
             }
         }
     }
+    let mut news = Value::Null;
+    if let (Some(id), Some(session::RUNNING)) = (&reusable, status.as_deref()) {
+        // A failed read only means nothing is said about restarts.
+        if let Ok(queries) = lake.session_queries(id).await {
+            let now = crate::cmd::job_fix::now_ms();
+            news = news_json(restart_news::report(seen, id, &queries, false, now).as_ref());
+        }
+    }
     let computes = if reusable.is_some() {
         Vec::new()
     } else {
@@ -349,6 +795,7 @@ async fn prepare(client: ApiClient, warehouse: &str) -> anyhow::Result<Value> {
         "warehouseId": found.id,
         "session": reusable,
         "sessionStatus": status,
+        "restartNews": news,
         "computes": computes
             .iter()
             .map(|c| json!({"id": c.id, "name": c.name, "description": c.description}))
@@ -356,8 +803,9 @@ async fn prepare(client: ApiClient, warehouse: &str) -> anyhow::Result<Value> {
     }))
 }
 
-/// Starts a session and remembers it for `gz sql`, even if the view was
-/// closed meanwhile, so it is never left running unknown.
+/// Starts a session with the web editor's worker counts and remembers it
+/// for `gz sql`, even if the view was closed meanwhile, so it is never left
+/// running unknown.
 async fn start(
     client: ApiClient,
     warehouse_id: i64,
@@ -366,7 +814,7 @@ async fn start(
 ) -> anyhow::Result<Value> {
     let profile = client.resolved().profile_name.clone();
     let session = Lakehouse::new(client)
-        .start(compute.id, warehouse_id)
+        .start(compute.id, warehouse_id, Workers::default())
         .await?;
     // The session works even if the profile can't be saved; gz sql will
     // just not find it again.
@@ -379,8 +827,8 @@ async fn start(
     Ok(json!({"session": session}))
 }
 
-fn outcome_json(reply: &Reply, seconds: f64) -> Value {
-    match reply {
+fn outcome_json(reply: &Reply, seconds: f64, reuse: Option<&Reuse>) -> Value {
+    let mut answer = match reply {
         Reply::Rows(page) => json!({
             "columns": page.columns,
             "rows": page.rows,
@@ -391,14 +839,18 @@ fn outcome_json(reply: &Reply, seconds: f64) -> Value {
         }),
         Reply::Done(message) => json!({"message": message, "seconds": seconds}),
         Reply::Stored | Reply::Running => json!({"message": "Finished.", "seconds": seconds}),
+    };
+    if let Some(reuse) = reuse {
+        answer["reuse"] = reuse.to_json();
     }
+    answer
 }
 
-fn output_of(answer: &Value) -> Output {
+fn output_of(answer: &Value, is_exact: bool) -> Output {
     let seconds = answer["seconds"].as_f64().unwrap_or_default();
     match answer["columns"].as_array() {
-        Some(columns) => Output::Rows(
-            Page {
+        Some(columns) => Output::Rows {
+            page: Page {
                 columns: columns
                     .iter()
                     .filter_map(|c| c.as_str().map(str::to_string))
@@ -410,7 +862,9 @@ fn output_of(answer: &Value) -> Output {
                 total_records: answer["totalRecords"].as_u64(),
             },
             seconds,
-        ),
+            reuse: reuse::parse(answer),
+            is_exact,
+        },
         None => Output::Message(
             answer["message"]
                 .as_str()
@@ -434,6 +888,9 @@ impl View for SqlView {
             self.on_edit_key(key, ctx);
             return Handled::Yes;
         }
+        if self.history.is_some() {
+            return self.on_history_key(key, ctx);
+        }
         let busy = self.is_busy();
         match key.code {
             KeyCode::Up | KeyCode::Char('k') if self.step == Step::Choose => {
@@ -449,6 +906,11 @@ impl View for SqlView {
             KeyCode::Enter if self.step == Step::Choose => self.start_session(ctx),
             KeyCode::Enter if !busy => self.run(ctx),
             KeyCode::Char('e') if !busy => self.editing = true,
+            KeyCode::Char('h') if !busy => {
+                self.scroll = 0;
+                self.read_history(ctx, None);
+            }
+            KeyCode::Char('d') if self.pending_dismissal.is_some() => self.dismiss_restart(ctx),
             KeyCode::Char('n') if !busy && self.warehouse_id.is_some() => {
                 self.session = None;
                 self.step = Step::Choose;
@@ -466,15 +928,19 @@ impl View for SqlView {
     }
 
     fn on_fetched(&mut self, id: u64, result: Result<Value, String>, ctx: &mut Ctx) {
+        if self.history.as_ref().and_then(|p| p.loading) == Some(id) {
+            return self.history_read(result);
+        }
         let answer = match (&self.step, result) {
             (Step::Preparing(i) | Step::Starting(i) | Step::Running(i), Ok(answer)) if *i == id => {
                 answer
             }
-            (Step::Preparing(i) | Step::Starting(i) | Step::Running(i), Err(err)) if *i == id => {
+            (Step::Running(i), Err(err)) if *i == id => return self.run_failed(err),
+            (Step::Preparing(i) | Step::Starting(i), Err(err)) if *i == id => {
                 self.step = Step::Failed(err);
                 return;
             }
-            // A cancel's answer, or one for a step left behind.
+            // A cancel's or dismissal's answer, or one for a step left behind.
             (_, Err(err)) => return ctx.toast(Tone::Error, err),
             _ => return,
         };
@@ -490,11 +956,7 @@ impl View for SqlView {
                 self.step = Step::Ready;
                 self.run(ctx);
             }
-            Step::Running(_) => {
-                self.output = Some(output_of(&answer));
-                self.is_restarting = false;
-                self.step = Step::Ready;
-            }
+            Step::Running(_) => self.ran(&answer),
             _ => {}
         }
     }
@@ -510,15 +972,20 @@ impl View for SqlView {
             .border_style(theme::border(true))
             .title(Span::styled(format!(" {} ", self.title()), theme::title()))
             .title(
-                Line::from(Span::styled(" ⏎ run · e edit ", theme::muted()))
+                Line::from(Span::styled(" ⏎ run · e edit · h history ", theme::muted()))
                     .alignment(Alignment::Right),
             )
             .padding(Padding::horizontal(1));
         let inner = block.inner(area);
         frame.render_widget(block, area);
-        let lines = self.lines(ui, inner.width as usize);
+        let width = inner.width as usize;
+        let lines = self.lines(ui, width);
         self.viewport = inner.height as usize;
         self.line_count = lines.len();
+        if self.history.is_some() {
+            let before = self.lines_before_history(ui, width);
+            self.follow_selection(before);
+        }
         self.scroll_by(0);
         let shown: Vec<Line> = lines
             .into_iter()
@@ -537,7 +1004,18 @@ impl View for SqlView {
             &[
                 ("⏎", "start the session (first) / run the query"),
                 ("e", "edit the query (⏎ runs, esc stops editing)"),
-                ("x", "cancel the running query"),
+                (
+                    "x",
+                    "cancel the running query (a shown estimate stays, marked)",
+                ),
+                (
+                    "h",
+                    "your recent statements on this warehouse (⏎ puts one in the query, m older)",
+                ),
+                (
+                    "d",
+                    "dismiss what the session's last restart could not put back",
+                ),
                 ("n", "start a new session"),
                 ("y", "copy the query"),
                 ("↑ ↓  PgUp PgDn", "pick a compute / scroll the results"),
@@ -547,11 +1025,25 @@ impl View for SqlView {
     }
 
     fn hints(&self) -> Vec<(&'static str, &'static str)> {
+        if self.history.is_some() {
+            return vec![
+                ("↑↓", "pick"),
+                ("⏎", "use"),
+                ("m", "older"),
+                ("esc", "close history"),
+            ];
+        }
         match self.step {
             Step::Choose => vec![("↑↓", "compute"), ("⏎", "start session"), ("esc", "back")],
             Step::Running(_) => vec![("x", "cancel"), ("esc", "back")],
             _ if self.editing => vec![("⏎", "run"), ("esc", "stop editing")],
-            _ => vec![("⏎", "run"), ("e", "edit"), ("y", "copy"), ("esc", "back")],
+            _ => vec![
+                ("⏎", "run"),
+                ("e", "edit"),
+                ("h", "history"),
+                ("y", "copy"),
+                ("esc", "back"),
+            ],
         }
     }
 
