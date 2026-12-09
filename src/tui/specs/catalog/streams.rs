@@ -13,12 +13,22 @@
 //!   (streamRowModel.js:16-41; health.py:15-17); an always-on stream whose current run was
 //!   never recorded is listed with status `stopped` and its health (listing.py:87-90,
 //!   230-253).
+//! - `POST etl /etl/dataset-stream/runs {"datasetId", "streamKey" | "streamJobId", "limit"}`
+//!   → `{success, runs, next}`, newest first; an always-on stream's history is named by its
+//!   `streamJobId` (app.py:5640-5660, dataset_streams/runs.py; web datasetStreamJobs.js:136-150)
+//! - `POST etl /etl/dataset-stream/job/{restart|turn-off|take-over|reset-checkpoint}
+//!   {"datasetId"}` → `{success, job}`; refused with the provider's sentence when the caller
+//!   is not the owner and lacks All (job_routes.py:95-120, 196-210, 390-415; web
+//!   datasetStreamJobs.js:91-104)
+//! - Frames: `POST data /getdata/streamFrames` (`views::stream_frames`)
 //! - `GET etl /etl/ontology/models?limit=100&offset=0` → `{items, capabilities}`
 //!   (app.py:2837-2898); detail `GET /etl/ontology/models/{id}` can be 100 KB+, so only its
 //!   summary is shown; releases `GET …/{id}/releases` (app.py:4058)
 //! - `DELETE etl /etl/ontology/models/{id}`: 409 while published releases exist (app.py:2943-2977)
 
 use std::time::Duration;
+
+use serde_json::Value;
 
 use crate::tui::format::{Format, StatusMap};
 use crate::tui::nav::{screen, Resource, Source, Verb};
@@ -27,6 +37,8 @@ use crate::tui::screen::{
     RelatedSpec, RequestSpec, ScreenSpec, Section, SectionBody, Select, Target,
 };
 use crate::tui::theme::BadgeTone;
+use crate::tui::views::stream_frames::StreamFrames;
+use crate::tui::views::Ctx;
 
 static STREAM_STATUS: StatusMap = StatusMap {
     entries: &[
@@ -48,6 +60,47 @@ const RUNNING: Cond = Cond {
     field: &["status"],
     any_of: &["running"],
 };
+
+const ALWAYS_ON: Cond = Cond {
+    field: &["alwaysOn"],
+    any_of: &["true"],
+};
+
+const LIVE_ONLY: Cond = Cond {
+    field: &["alwaysOn"],
+    any_of: &["false"],
+};
+
+const RUN_COLUMNS: &[Column] = &[
+    Column::new("Run", &["jobIdentifier"], Format::Text),
+    Column::new("Status", &["status"], Format::Status(&STREAM_STATUS)),
+    Column::new("Started", &["startedAt"], Format::RelTime),
+    Column::new("Ended", &["endedAt"], Format::RelTime),
+    Column::new("Records", &["stats.totalRecords"], Format::Number),
+    Column::new("Why it ended", &["endReason"], Format::Text),
+];
+
+/// `w`: the stream's frames, live.
+fn watch_frames(row: &Value, ctx: &mut Ctx) {
+    match row["streamKey"].as_str() {
+        Some(key) => {
+            let title = row["datasetName"].as_str().unwrap_or(key).to_string();
+            ctx.push(Box::new(StreamFrames::new(key, title)));
+        }
+        None => ctx.toast(
+            crate::tui::app::Tone::Info,
+            "This stream has no running run to watch",
+        ),
+    }
+}
+
+const fn job_request(path: &'static str, success: &'static str) -> ActionKind {
+    ActionKind::Request(RequestSpec {
+        source: Source::post("etl", path, r#"{"datasetId":{datasetId}}"#),
+        success,
+        after: After::Refresh,
+    })
+}
 
 pub static STREAMS: ScreenSpec = ScreenSpec {
     noun: "stream",
@@ -85,9 +138,49 @@ pub static STREAMS: ScreenSpec = ScreenSpec {
                 body: SectionBody::Object(&["stats"]),
             },
         ],
+        related: &[
+            RelatedSpec {
+                title: "Runs",
+                source: Source::post(
+                    "etl",
+                    "/etl/dataset-stream/runs",
+                    r#"{"datasetId":{datasetId},"streamKey":"{streamKey}","limit":20}"#,
+                ),
+                columns: RUN_COLUMNS,
+                when: Some(LIVE_ONLY),
+                empty: "No runs recorded",
+                limit: 20,
+            },
+            RelatedSpec {
+                title: "Runs",
+                source: Source::post(
+                    "etl",
+                    "/etl/dataset-stream/runs",
+                    r#"{"datasetId":{datasetId},"streamJobId":{streamJobId},"limit":20}"#,
+                ),
+                columns: RUN_COLUMNS,
+                when: Some(ALWAYS_ON),
+                empty: "No runs recorded",
+                limit: 20,
+            },
+        ],
         ..DetailSpec::BLANK
     }),
-    actions: &[ActionSpec::new(
+    actions: &[
+        ActionSpec::new('w', "Watch frames", ActionKind::Custom(watch_frames)).when(RUNNING),
+        ActionSpec::new('R', "Restart always-on stream", job_request("/etl/dataset-stream/job/restart", "Always-on stream restarting"))
+            .confirm("Restart the always-on stream of {datasetName}? Watchers see a short gap.")
+            .when(ALWAYS_ON),
+        ActionSpec::new('T', "Turn off always-on stream", job_request("/etl/dataset-stream/job/turn-off", "Always-on stream turned off"))
+            .destructive("Turn off the always-on stream of {datasetName}? It stops and stays off until turned on; its settings are kept.")
+            .when(ALWAYS_ON),
+        ActionSpec::new('t', "Take over always-on stream", job_request("/etl/dataset-stream/job/take-over", "You own the always-on stream"))
+            .confirm("Take over the always-on stream of {datasetName}? It restarts and then runs with your access.")
+            .when(ALWAYS_ON),
+        ActionSpec::new('C', "Reset checkpoint", job_request("/etl/dataset-stream/job/reset-checkpoint", "Checkpoint reset"))
+            .destructive("Reset the checkpoint of {datasetName}'s always-on stream? It reads its source again from the start, and its table may get rows twice.")
+            .when(ALWAYS_ON),
+        ActionSpec::new(
         'x',
         "Stop stream",
         ActionKind::Request(RequestSpec {
@@ -103,7 +196,8 @@ pub static STREAMS: ScreenSpec = ScreenSpec {
     .destructive(
         "Stop this stream of {datasetName}? It stops for everyone watching it; the dataset's other streams keep running. An always-on stream keeps running and is only detached.",
     )
-    .when(RUNNING)],
+    .when(RUNNING),
+    ],
     links: &[LinkSpec {
         key: 'D',
         label: "dataset",

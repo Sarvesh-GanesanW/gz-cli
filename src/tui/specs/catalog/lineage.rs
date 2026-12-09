@@ -10,6 +10,8 @@
 //!   nextOffset}`, rows keyed by `assetId` (app.py:2227-2287; limit 1..100)
 //! - `GET etl /etl/lineage/assets/{assetId}?depth=1&…` → `{graph}` (app.py:2290-2331)
 //! - `GET etl /etl/lineage/assets/{assetId}/impact?depth=3` → `{assets, jobs, …}` (app.py:2363-2427)
+//! - Movement and schema versions (`m`): `views::asset_history`, contracts in
+//!   `cmd::lineage_history`
 
 use serde_json::{json, Value};
 
@@ -23,6 +25,7 @@ use crate::tui::screen::{
 };
 use crate::tui::shape::Paging;
 use crate::tui::specs::connections::TYPE_LABELS;
+use crate::tui::views::asset_history::AssetHistory;
 use crate::tui::views::lineage_graph::{lakehouse_table, LineageGraph};
 use crate::tui::views::Ctx;
 
@@ -137,6 +140,14 @@ fn open_graph(row: &Value, ctx: &mut Ctx) {
     }
 }
 
+/// `m`: how data moved through the asset, and its schema versions.
+fn open_history(row: &Value, ctx: &mut Ctx) {
+    match row["assetId"].as_i64() {
+        Some(id) => ctx.push(Box::new(AssetHistory::new(id, asset_title(row)))),
+        None => ctx.toast(crate::tui::app::Tone::Error, "This asset has no id"),
+    }
+}
+
 fn open_table(row: &Value, ctx: &mut Ctx) {
     match lakehouse_table(row) {
         Some(preview) => ctx.push(Box::new(preview)),
@@ -221,6 +232,11 @@ pub static ASSETS: ScreenSpec = ScreenSpec {
     }),
     actions: &[
         ActionSpec::new('v', "View graph", ActionKind::Custom(open_graph)),
+        ActionSpec::new(
+            'm',
+            "Movement and schema versions",
+            ActionKind::Custom(open_history),
+        ),
         ActionSpec::new('t', "Open lakehouse table", ActionKind::Custom(open_table))
             .when(LAKEHOUSE_ASSET),
     ],

@@ -59,3 +59,56 @@ fn stop_ends_only_the_selected_stream() {
         "the provider stops every stream of the dataset without a streamKey"
     );
 }
+
+#[test]
+fn always_on_streams_restart_through_their_job_route() {
+    let mut app = streams();
+    select_row(&mut app, &["datasetId"], "9");
+    press(&mut app, &[KeyCode::Char('R')]);
+    let Some(Overlay::Confirm { confirm, request }) = &app.overlay else {
+        panic!("restart asks first");
+    };
+    assert!(confirm.message.contains("events"), "{}", confirm.message);
+    assert_eq!(request.path, "/etl/dataset-stream/job/restart");
+    assert_eq!(request.body, Some(json!({"datasetId": 9})));
+}
+
+#[test]
+fn job_actions_are_offered_only_on_always_on_streams() {
+    let mut app = streams();
+    select_row(&mut app, &["jobIdentifier"], "j1");
+    press(&mut app, &[KeyCode::Char('T')]);
+    assert!(
+        app.overlay.is_none(),
+        "a live-only stream has no always-on job"
+    );
+}
+
+#[test]
+fn watching_polls_the_selected_streams_frames() {
+    let mut app = streams();
+    select_row(&mut app, &["jobIdentifier"], "j2");
+    press(&mut app, &[KeyCode::Char('w')]);
+    let request = last_fetch(&app);
+    assert_eq!(
+        (request.service.as_str(), request.path.as_str()),
+        ("data", "/getdata/streamFrames")
+    );
+    assert_eq!(
+        request.body,
+        Some(json!({"streams": [{"streamKey": "7:preview:ana", "afterSeq": 0}]}))
+    );
+}
+
+#[test]
+fn a_live_streams_detail_lists_its_runs_by_key() {
+    let mut app = streams();
+    select_row(&mut app, &["jobIdentifier"], "j1");
+    press(&mut app, &[KeyCode::Enter]);
+    let request = last_fetch(&app);
+    assert_eq!(request.path, "/etl/dataset-stream/runs");
+    assert_eq!(
+        request.body,
+        Some(json!({"datasetId": 7, "streamKey": "7:shared", "limit": 20}))
+    );
+}

@@ -3,6 +3,7 @@ use reqwest::Method;
 use serde_json::{json, Value};
 
 use crate::cli::{ExternalAction, JobsAction, LineageAction, OntologyAction, RunChoiceArgs};
+use crate::cmd::run_insights;
 use crate::cmd::run_wait::{self, WaitPlan};
 use crate::cmd::{seg, Runtime};
 use crate::output::OutputFormat;
@@ -80,13 +81,27 @@ pub async fn run(rt: &Runtime, action: &JobsAction) -> Result<()> {
             rt.get(SVC, "/etl/consumption-metrics/aggregates/projects", &[])
                 .await
         }
-        JobsAction::Insights { job_id } => {
-            rt.get(
-                SVC,
-                &format!("/etl/consumption-metrics/jobs/{job_id}/insights"),
-                &[],
-            )
-            .await
+        JobsAction::Insights {
+            job_id,
+            from,
+            to,
+            provider,
+            generate,
+            wait_secs,
+        } => {
+            let now = crate::cmd::job_fix::now_ms();
+            let period =
+                run_insights::Period::resolve(from.as_deref(), to.as_deref(), *provider, now)?;
+            let wait = std::time::Duration::from_secs(*wait_secs);
+            run_insights::job(rt, *job_id, &period, *generate, wait).await
+        }
+        JobsAction::RunInsight {
+            execution,
+            generate,
+            wait_secs,
+        } => {
+            let wait = std::time::Duration::from_secs(*wait_secs);
+            run_insights::run(rt, execution, *generate, wait).await
         }
         JobsAction::Collect { execution, body } => {
             let path = format!("/etl/observability/executions/{}/collect", seg(execution));
@@ -312,9 +327,7 @@ async fn lineage(rt: &Runtime, action: &LineageAction) -> Result<()> {
             push_opt(&mut query, "runId", run);
             rt.get(SVC, &format!("{ASSETS}/{id}"), &query).await
         }
-        LineageAction::Movement { id } => {
-            rt.get(SVC, &format!("{ASSETS}/{id}/movement"), &[]).await
-        }
+        LineageAction::Movement { id } => crate::cmd::lineage_history::movement(rt, *id).await,
         LineageAction::Impact { id, depth } => {
             let mut query = Vec::new();
             push_opt(&mut query, "depth", depth);
@@ -336,11 +349,8 @@ async fn lineage(rt: &Runtime, action: &LineageAction) -> Result<()> {
                 &["displayName", "assetType", "depth", "assetId"],
             )
         }
-        LineageAction::Versions { id } => {
-            let mut query = Vec::new();
-            push_opt(&mut query, "limit", &rt.limit);
-            rt.get(SVC, &format!("{ASSETS}/{id}/versions"), &query)
-                .await
+        LineageAction::Versions { id, offset, all } => {
+            crate::cmd::lineage_history::versions(rt, *id, *offset, *all).await
         }
         LineageAction::Connections => rt.get(SVC, "/etl/lineage/connections", &[]).await,
         LineageAction::Graph(args) => crate::cmd::lineage_graph::run(rt, args).await,

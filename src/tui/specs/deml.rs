@@ -34,6 +34,7 @@ use crate::tui::screen::{
     SectionBody, Select, Sort, Target,
 };
 use crate::tui::theme::BadgeTone;
+use crate::tui::views::notebook_run::NotebookRun;
 use crate::tui::views::run_job::RunJob;
 use crate::tui::views::run_log::{follow, RunLog, RunTarget};
 use crate::tui::views::{Ctx, Effect, HandOff, RowContext};
@@ -784,6 +785,11 @@ static NOTEBOOK_PROJECTS: ScreenSpec = ScreenSpec {
     ..ScreenSpec::BLANK
 };
 
+/// `R`: run the notebook to the end on its own pod (`gz notebooks run`).
+fn run_notebook(row: &RowContext, ctx: &mut Ctx) {
+    ctx.push(Box::new(NotebookRun::new(row)));
+}
+
 static NOTEBOOKS: ScreenSpec = ScreenSpec {
     noun: "notebook",
     columns: &[
@@ -811,6 +817,7 @@ static NOTEBOOKS: ScreenSpec = ScreenSpec {
         ..DetailSpec::BLANK
     }),
     actions: &[
+        ActionSpec::new('R', "Run notebook…", ActionKind::CustomRow(run_notebook)),
         ActionSpec::new(
             'e',
             "Rename",

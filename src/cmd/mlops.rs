@@ -145,6 +145,19 @@ pub async fn notebooks(rt: &Runtime, action: &NotebooksAction) -> Result<()> {
                 .await?;
             rt.show(value).await
         }
+        NotebooksAction::Run(args) => crate::cmd::notebook_runs::start(rt, args).await,
+        NotebooksAction::RunStatus {
+            project_id,
+            notebook_id,
+            run_id,
+            wait,
+        } => crate::cmd::notebook_runs::status(rt, *project_id, *notebook_id, run_id, *wait).await,
+        NotebooksAction::RunStop {
+            project_id,
+            notebook_id,
+            run_id,
+            yes,
+        } => crate::cmd::notebook_runs::stop(rt, *project_id, *notebook_id, run_id, *yes).await,
         NotebooksAction::Unpublish { notebook_id, name } => {
             let value = rt
                 .http

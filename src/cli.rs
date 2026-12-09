@@ -123,6 +123,11 @@ pub enum Command {
     Data(DataArgs),
     #[command(about = "ETL jobs: submit, status, logs, observability")]
     Jobs(JobsArgs),
+    #[command(
+        about = "Resource Master: every resource on the site, who created it and when",
+        long_about = crate::cmd::resources::RESOURCES_ABOUT
+    )]
+    Resources(crate::cmd::resources::ResourcesArgs),
     #[command(about = "MLOps notebooks (Jupyter)")]
     Notebooks(NotebooksArgs),
     #[command(about = "MLflow models and experiments")]
@@ -3326,8 +3331,58 @@ pub enum JobsAction {
     ExecutionMetrics { execution: String },
     #[command(about = "Project-level metric aggregates")]
     ProjectMetrics,
-    #[command(about = "Insights for a job")]
-    Insights { job_id: i64 },
+    #[command(
+        about = "A job's AI resource analysis over its runs in a period (--generate makes a new one)",
+        after_help = INSIGHTS_HELP
+    )]
+    Insights {
+        #[arg(help = "Job id or name")]
+        job_id: i64,
+        #[arg(
+            long,
+            value_name = "WHEN",
+            help = "Period start, UTC (default: 30 days before --to)"
+        )]
+        from: Option<String>,
+        #[arg(long, value_name = "WHEN", help = "Period end, UTC (default: now)")]
+        to: Option<String>,
+        #[arg(long, value_enum, help = "Only runs on this engine (default: both)")]
+        provider: Option<crate::cmd::run_insights::InsightProvider>,
+        #[arg(
+            long,
+            help = "Generate a new analysis now and wait for it (uses AI tokens)"
+        )]
+        generate: bool,
+        #[arg(
+            long,
+            value_name = "SECS",
+            default_value_t = 180,
+            requires = "generate",
+            help = "How long --generate waits"
+        )]
+        wait_secs: u64,
+    },
+    #[command(
+        about = "One run's AI resource insight: summary, findings, recommendations (--generate makes it)",
+        after_help = RUN_INSIGHT_HELP
+    )]
+    RunInsight {
+        #[arg(help = "Run (execution) id, from `gz projects job-runs` or `gz usage compute`")]
+        execution: String,
+        #[arg(
+            long,
+            help = "Generate the insight now and wait for it (uses AI tokens)"
+        )]
+        generate: bool,
+        #[arg(
+            long,
+            value_name = "SECS",
+            default_value_t = 180,
+            requires = "generate",
+            help = "How long --generate waits"
+        )]
+        wait_secs: u64,
+    },
     #[command(about = "Collect observability for an execution")]
     Collect {
         execution: String,
@@ -3381,6 +3436,25 @@ pub enum JobsAction {
     )]
     Backfill(BackfillArgs),
 }
+
+const INSIGHTS_HELP: &str = "\
+Reads the job's saved analysis for the period. --generate asks for a new one \
+over the runs in it and waits until it is saved; the same input gives the \
+saved one back without new AI spend. Times take a UTC date or time \
+(2026-11-01, 2026-11-01T08:00) or an instant with a zone.
+
+Examples:
+  gz jobs insights 3013
+  gz jobs insights 3013 --from 2026-11-01 --to 2026-12-01 --provider spark --generate";
+
+const RUN_INSIGHT_HELP: &str = "\
+Reads the insight saved for the run. --generate asks gz-chat for one over the \
+run's collected telemetry and waits for it; a run whose telemetry was not \
+collected yet is refused (collect it with `gz jobs collect <run>`).
+
+Examples:
+  gz jobs run-insight 41f09d410c0843ff9d74342fd795f33b
+  gz jobs run-insight 41f09d410c0843ff9d74342fd795f33b --generate";
 
 const COMPARE_ABOUT: &str = "\
 Two finished runs side by side: status, start, end and duration; requested
@@ -3519,16 +3593,36 @@ pub enum LineageAction {
         #[arg(long, help = "Lineage as of this run")]
         run: Option<u64>,
     },
-    #[command(about = "How data moved into and out of an asset")]
-    Movement { id: u64 },
+    #[command(
+        about = "How data moved into and out of an asset: each hop, the job or dataset that made it, and its proof",
+        after_help = "Evidence: runtime (seen in a run), code (compiled from the job's code) or saved (a chart's or dashboard's config).\n\nExample:\n  gz jobs lineage movement 3601"
+    )]
+    Movement {
+        #[arg(help = "Lineage asset id, or an asset name")]
+        id: u64,
+    },
     #[command(about = "What breaks downstream if this asset changes")]
     Impact {
         id: u64,
         #[arg(long, value_parser = clap::value_parser!(u8).range(1..=5), help = "Hops (1-5)")]
         depth: Option<u8>,
     },
-    #[command(about = "Schema and lineage versions of an asset")]
-    Versions { id: u64 },
+    #[command(
+        about = "Schema versions of an asset: columns added, removed and changed, and the run that saw each",
+        after_help = "--limit sets the page size (1-100, default 20).\n\nExamples:\n  gz jobs lineage versions 3601\n  gz jobs lineage versions 3601 --offset 20\n  gz jobs lineage versions 3601 --all -o json"
+    )]
+    Versions {
+        #[arg(help = "Lineage asset id, or an asset name")]
+        id: u64,
+        #[arg(
+            long,
+            default_value_t = 0,
+            help = "Versions to skip (for the next page)"
+        )]
+        offset: u64,
+        #[arg(long, conflicts_with = "offset", help = "Read every version")]
+        all: bool,
+    },
     #[command(about = "Connections that have lineage")]
     Connections,
     #[command(
@@ -3698,6 +3792,36 @@ pub enum NotebooksAction {
     GetPublished { name: String },
     #[command(about = "Unpublish a notebook")]
     Unpublish { notebook_id: i64, name: String },
+    #[command(
+        about = "Run a saved notebook to the end on its own pod, with parameters",
+        after_help = crate::cmd::notebook_runs::RUN_EXIT_HELP
+    )]
+    Run(crate::cmd::notebook_runs::NotebookRunArgs),
+    #[command(about = "How a notebook run is going: status, cells done, outputs, error")]
+    RunStatus {
+        #[arg(help = "Project id or name")]
+        project_id: i64,
+        #[arg(help = "Notebook id or name")]
+        notebook_id: i64,
+        #[arg(help = "The runId `gz notebooks run` printed")]
+        run_id: String,
+        #[arg(
+            long,
+            help = "Wait for the run to end; the exit code says how it ended"
+        )]
+        wait: bool,
+    },
+    #[command(about = "Stop a notebook run (what ran so far is kept)")]
+    RunStop {
+        #[arg(help = "Project id or name")]
+        project_id: i64,
+        #[arg(help = "Notebook id or name")]
+        notebook_id: i64,
+        #[arg(help = "The runId `gz notebooks run` printed")]
+        run_id: String,
+        #[arg(long, short = 'y', help = "Do not ask for confirmation")]
+        yes: bool,
+    },
 }
 
 // ---------- models ----------
@@ -5313,14 +5437,24 @@ pub enum DatasetsAction {
     List,
     #[command(about = "Get a dataset")]
     Get { id: String },
+    #[command(
+        about = "Live streams of streaming datasets: start, watch, runs, always-on, alerts",
+        long_about = crate::cmd::dataset_streams::args::STREAMS_ABOUT
+    )]
+    Streams {
+        #[command(subcommand)]
+        action: crate::cmd::dataset_streams::StreamsAction,
+    },
 }
 
 impl DatasetsArgs {
-    /// The Designer action this shortcut stands for.
-    pub fn designer_action(&self) -> DesignerAction {
+    /// The Designer action this shortcut stands for; `None` for the
+    /// stream commands, which are not Designer actions.
+    pub fn designer_action(&self) -> Option<DesignerAction> {
         match &self.action {
-            None | Some(DatasetsAction::List) => DesignerAction::Datasets,
-            Some(DatasetsAction::Get { id }) => DesignerAction::Dataset { id: id.clone() },
+            None | Some(DatasetsAction::List) => Some(DesignerAction::Datasets),
+            Some(DatasetsAction::Get { id }) => Some(DesignerAction::Dataset { id: id.clone() }),
+            Some(DatasetsAction::Streams { .. }) => None,
         }
     }
 }
@@ -6147,16 +6281,17 @@ mod tests {
         };
         assert!(matches!(
             action(&["gz", "datasets"]),
-            DesignerAction::Datasets
+            Some(DesignerAction::Datasets)
         ));
         assert!(matches!(
             action(&["gz", "datasets", "list"]),
-            DesignerAction::Datasets
+            Some(DesignerAction::Datasets)
         ));
         assert!(matches!(
             action(&["gz", "datasets", "get", "1888"]),
-            DesignerAction::Dataset { id } if id == "1888"
+            Some(DesignerAction::Dataset { id }) if id == "1888"
         ));
+        assert!(action(&["gz", "datasets", "streams", "list"]).is_none());
     }
 
     /// Same name *and* type as the global flag, so clap reads it safely:

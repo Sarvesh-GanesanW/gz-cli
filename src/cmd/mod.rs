@@ -35,6 +35,7 @@ pub mod code_unattended;
 pub mod code_worktree;
 pub mod data_branch;
 pub mod datafs;
+pub mod dataset_streams;
 pub mod devloop;
 pub mod explain;
 pub mod flow_api;
@@ -54,14 +55,18 @@ pub mod jobs_compare;
 pub mod lakehouse;
 pub mod lakehouse_table;
 pub mod lineage_graph;
+pub mod lineage_history;
 pub mod mcp;
 pub mod mcp_servers;
 pub mod mlops;
 pub mod model_access;
+pub mod notebook_runs;
 pub mod open;
 pub mod ops;
 pub mod quality;
+pub mod resources;
 pub mod review;
+pub mod run_insights;
 pub mod run_wait;
 pub mod search;
 pub mod skills;
@@ -264,6 +269,7 @@ pub async fn dispatch(rt: &Runtime, command: &Command) -> Result<()> {
         Command::Fs(args) => datafs::fs(rt, &args.action).await,
         Command::Data(args) => datafs::data(rt, &args.action).await,
         Command::Jobs(args) => jobs::run(rt, &args.action).await,
+        Command::Resources(args) => resources::run(rt, args).await,
         Command::Notebooks(args) => mlops::notebooks(rt, &args.action).await,
         Command::Models(args) => mlops::models(rt, &args.action).await,
         Command::Agents(args) => agents::agents(rt, &args.action).await,
@@ -290,7 +296,13 @@ pub async fn dispatch(rt: &Runtime, command: &Command) -> Result<()> {
         Command::Usage(args) => usage::dispatch(rt, args).await,
         Command::Flows(args) => flows::run(rt, &args.action).await,
         Command::Approvals(args) => approvals::run(rt, &args.action).await,
-        Command::Datasets(args) => apps::designer(rt, &args.designer_action()).await,
+        Command::Datasets(args) => match (&args.action, args.designer_action()) {
+            (Some(crate::cli::DatasetsAction::Streams { action }), _) => {
+                dataset_streams::run(rt, action).await
+            }
+            (_, Some(action)) => apps::designer(rt, &action).await,
+            (_, None) => anyhow::bail!("this datasets command has no handler"),
+        },
         Command::Skills(args) => skills::run(rt, &args.action).await,
         Command::Plugins(args) => skills::plugins(rt, &args.action).await,
         Command::Fix(args) => job_fix::run(rt, args).await,

@@ -85,6 +85,32 @@ fn job_usage_reads_seconds_and_float_costs() {
     );
     press(&mut app, &[KeyCode::Enter]);
     assert_eq!(last_fetch(&app).path, "/etl/consumption-metrics/faa4");
+    answer(
+        &mut app,
+        json!({"executionId": "faa4", "status": "succeeded",
+            "insight": {"model": {"name": "Claude"}, "generatedAt": "2026-11-08T11:00:00Z",
+                "stale": false, "content": {"summary": "The run waits on reads.",
+                "findings": [
+                    {"severity": "low", "title": "Small files", "recommendation": "Compact"},
+                    {"severity": "high", "title": "Idle executors", "recommendation": "Use 2 workers"}],
+                "warnings": [{"code": "partial", "message": "Some stages lacked metrics"}]}}}),
+    );
+    let screen = draw(&mut app, 120, 80);
+    assert!(screen.contains("The run waits on reads."), "{screen}");
+    let high = screen
+        .find("[high] Idle executors — Use 2 workers")
+        .expect("findings shown");
+    let low = screen
+        .find("[low] Small files")
+        .expect("every finding shown");
+    assert!(high < low, "most severe first");
+    assert!(screen.contains("⚠ Some stages lacked metrics"), "{screen}");
+    press(&mut app, &[KeyCode::Char('I')]);
+    let Some(crate::tui::app::Overlay::Confirm { confirm, request }) = &app.overlay else {
+        panic!("generating spends AI tokens, so it asks first");
+    };
+    assert!(confirm.message.contains("AI tokens"));
+    assert_eq!(request.path, "/etl/observability/executions/faa4/insights");
 }
 
 #[test]

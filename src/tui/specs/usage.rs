@@ -13,12 +13,19 @@
 //!   (ETL `app.py:1458-1607`); detail `GET …/{executionId}` (`app.py:1619`)
 //! - `GET etl /etl/consumption-metrics/aggregates/projects` → per project;
 //!   `?groupBy=job&projectId=` lists a project's jobs, `?jobId=` a job's runs
+//! - A run's AI insight rides on its detail (`insight: {model, generatedAt, stale, content:
+//!   {summary, findings, warnings}}`); `POST etl /etl/observability/executions/{id}/insights`
+//!   generates it, 200 when ready or 202 while it is written (ETL `app.py:1716-1735`,
+//!   1855-1955; web Utils/etlUtlis.js:2478-2516). Same contract as `gz jobs run-insight`.
 
-use crate::tui::format::{Format, StatusMap, TimeUnit};
+use serde_json::{json, Value};
+
+use crate::cmd::run_insights::{content_of, finding_rows};
+use crate::tui::format::{text_of, Format, StatusMap, TimeUnit};
 use crate::tui::nav::{Drill, GridSpec, Resource, Source, View};
 use crate::tui::screen::{
-    ActionKind, ActionSpec, Column, DetailField, DetailSpec, Goto, Identity, LinkSpec, ScreenSpec,
-    Section, SectionBody, Select, Sort, Target,
+    ActionKind, ActionSpec, After, Column, DetailField, DetailSpec, Goto, Identity, LinkSpec,
+    RequestSpec, ScreenSpec, Section, SectionBody, Select, Sort, Target,
 };
 use crate::tui::specs::chat::METRIC_SECTIONS;
 use crate::tui::theme::BadgeTone;
@@ -269,6 +276,50 @@ const TO_PROJECT_USAGE: LinkSpec = LinkSpec {
     when: None,
 };
 
+/// The run's insight as reading text: summary, findings most severe
+/// first, then warnings.
+fn insight_text(row: &mut Value, _now_ms: i64) {
+    let insight = &row["insight"];
+    if !insight.is_object() {
+        return;
+    }
+    let content = content_of(insight);
+    let mut parts = Vec::new();
+    if let Some(summary) = content["summary"].as_str() {
+        parts.push(summary.to_string());
+    }
+    for finding in finding_rows(content) {
+        let mut line = format!(
+            "• [{}] {}",
+            text_of(&finding["severity"]),
+            text_of(&finding["title"])
+        );
+        if let Some(advice) = finding["recommendation"].as_str() {
+            line.push_str(&format!(" — {advice}"));
+        }
+        parts.push(line);
+    }
+    for warning in content["warnings"].as_array().into_iter().flatten() {
+        parts.push(format!("⚠ {}", text_of(&warning["message"])));
+    }
+    row["insightText"] = json!(parts.join("\n"));
+}
+
+const GENERATE_INSIGHT: ActionSpec = ActionSpec::new(
+    'I',
+    "Generate AI insight",
+    ActionKind::Request(RequestSpec {
+        source: Source::post(
+            "etl",
+            "/etl/observability/executions/{executionId}/insights",
+            "{}",
+        ),
+        success: "Insight requested; it shows in this run's detail once written (r reloads)",
+        after: After::Refresh,
+    }),
+)
+.confirm("Generate an AI insight for this run? It uses AI tokens; unchanged telemetry gives the saved one back.");
+
 pub static JOB_USAGE: ScreenSpec = ScreenSpec {
     noun: "execution",
     columns: &[
@@ -359,9 +410,24 @@ pub static JOB_USAGE: ScreenSpec = ScreenSpec {
                     DetailField::new("Sent", &["usage.network.transmitBytes"], Format::Bytes),
                 ]),
             },
+            Section {
+                title: "AI insight",
+                body: SectionBody::Fields(&[
+                    DetailField::new("By", &["insight.model.name"], Format::Text).optional(),
+                    DetailField::new("Generated", &["insight.generatedAt"], Format::DateTime)
+                        .optional(),
+                    DetailField::new("Out of date", &["insight.stale"], Format::Bool).optional(),
+                ]),
+            },
+            Section {
+                title: "Insight",
+                body: SectionBody::Text(&["insightText"]),
+            },
         ],
         ..DetailSpec::BLANK
     }),
+    actions: &[GENERATE_INSIGHT],
+    enrich: Some(insight_text),
     links: &[TO_PROJECT_USAGE],
     empty: "No job executions in the last 30 days.",
     ..ScreenSpec::BLANK

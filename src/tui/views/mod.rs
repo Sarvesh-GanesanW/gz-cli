@@ -7,11 +7,13 @@
 //! copying and running row actions. The app owns the [`ViewStack`]; Esc
 //! pops the top view unless the view handles it.
 
+pub mod asset_history;
 pub mod cron;
 pub mod detail;
 pub mod form_host;
 pub mod home;
 pub mod lineage_graph;
+pub mod notebook_run;
 pub mod playground;
 mod poll;
 pub mod run_job;
@@ -21,6 +23,7 @@ pub mod schedule_run;
 pub mod schema_browser;
 pub mod search;
 pub mod sql;
+pub mod stream_frames;
 pub mod table_preview;
 pub mod text_table;
 pub mod transcript;

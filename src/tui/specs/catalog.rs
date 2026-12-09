@@ -1,9 +1,10 @@
-//! Catalog: data catalog, usage, lineage, streams, ontology and log exports.
+//! Catalog: data catalog, resource master, usage, lineage, streams, ontology and log exports.
 //! The data screens live in `catalog/`, one file each.
 
 mod data_catalog;
 mod lineage;
 mod log_exports;
+mod resources;
 mod streams;
 
 use crate::tui::nav::Module;
@@ -14,6 +15,7 @@ pub const MODULE: Module = Module {
     icon: "▦",
     resources: &[
         data_catalog::RESOURCE,
+        resources::RESOURCE,
         usage::AI_USAGE_RESOURCE,
         usage::AGENT_USAGE_RESOURCE,
         usage::JOB_USAGE_RESOURCE,

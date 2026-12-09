@@ -143,3 +143,37 @@ fn a_lakehouse_asset_opens_its_table() {
     press(&mut app, &[KeyCode::Char('t')]);
     assert_eq!(last_fetch(&app).path, "/connection/1357");
 }
+
+#[test]
+fn m_shows_the_assets_movement_and_schema_versions() {
+    let mut app = lineage();
+    select_row(&mut app, &["Name"], "ManufacturingLineage");
+    press(&mut app, &[KeyCode::Enter]);
+    answer(
+        &mut app,
+        json!({"assets": [asset(1184, "manufacturing.machine_telemetry")], "hasMore": false}),
+    );
+    press(&mut app, &[KeyCode::Char('m')]);
+    assert_eq!(
+        app.views.titles(),
+        ["History of manufacturing.machine_telemetry"]
+    );
+    answer_path(
+        &mut app,
+        "/etl/lineage/assets/1184/movement",
+        json!({"movement": {"graph": {"assets": [], "relations": [], "jobVersions": []}}}),
+    );
+    answer_path(
+        &mut app,
+        "/etl/lineage/assets/1184/versions?limit=20&offset=0",
+        json!({"versions": [{"versionNumber": 3, "schema": {"columns": [{"name": "a"}]},
+            "changeSummary": {"added": [], "removed": [{"name": "old"}], "changed": []}}],
+            "total": 3, "offset": 0, "hasMore": true, "nextOffset": 1}),
+    );
+    let screen = draw(&mut app, 120, 30);
+    assert!(
+        screen.contains("No job, dataset or chart reads"),
+        "{screen}"
+    );
+    assert!(screen.contains("1-1 of 3 versions"), "{screen}");
+}
