@@ -1274,7 +1274,10 @@ pub enum AuthAction {
         api_key: bool,
         #[arg(long, help = "Username or email (prompted if missing)")]
         username: Option<String>,
-        #[arg(long, help = "Read the password from stdin instead of prompting")]
+        #[arg(
+            long,
+            help = "Read the password from stdin instead of prompting; an invited user's new password follows on the next two lines"
+        )]
         password_stdin: bool,
         #[arg(
             long,
@@ -3235,7 +3238,9 @@ pub enum SitesAction {
 
 #[derive(Args, Debug)]
 pub struct RequestArgs {
-    #[arg(help = "Service key (see `gz doctor`), e.g. lakehouse, etl, chat, datasets")]
+    #[arg(
+        help = "Service key (see `gz doctor`), e.g. lakehouse, etl, chat, datasets, git; the web app's API names (projects, access, Identity) work too"
+    )]
     pub service: String,
     #[arg(help = "HTTP method")]
     pub method: String,
@@ -3803,15 +3808,8 @@ pub enum AdminAction {
 
 #[derive(Subcommand, Debug)]
 pub enum AdminUsersAction {
-    #[command(about = "List users")]
-    List {
-        #[arg(
-            long,
-            value_name = "TOKEN",
-            help = "Next page (token printed by the previous list)"
-        )]
-        next: Option<String>,
-    },
+    #[command(about = "List users (the first 60; --limit shows fewer)")]
+    List,
     #[command(about = "Show one user")]
     Get { username: String },
     #[command(about = "Invite a user (emails a temporary password)")]
@@ -3851,15 +3849,8 @@ pub enum AdminUsersAction {
 
 #[derive(Subcommand, Debug)]
 pub enum AdminGroupsAction {
-    #[command(about = "List groups")]
-    List {
-        #[arg(
-            long,
-            value_name = "TOKEN",
-            help = "Next page (token printed by the previous list)"
-        )]
-        next: Option<String>,
-    },
+    #[command(about = "List groups (the first 60; --limit shows fewer)")]
+    List,
     #[command(about = "Users in a group")]
     Members {
         group: String,

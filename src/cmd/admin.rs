@@ -1,8 +1,10 @@
-//! Site administration: Cognito users and groups (AdminQueries gateway),
-//! chat budgets (chat service), sites, billing (admin gateway), and sender
-//! emails (notifications gateway) — the same calls the web app's admin pages
-//! make (`user/User Console/Users & Roles/userActions.js`, `home/utils.js`,
-//! `Utils/adminUtils.js`, `Utils/billingUtils.js`, `Utils/notificationUtils.js`).
+//! Site administration: Cognito users and groups (the Identity gateway, gz
+//! key `adminqueries`), chat budgets (chat service), sites, billing (admin
+//! gateway), and sender emails (notifications gateway) — the same calls the
+//! web app's admin pages make (`user/User Console/Users & Roles/userActions.js`,
+//! `home/utils.js`, `Utils/adminUtils.js`, `Utils/billingUtils.js`,
+//! `Utils/notificationUtils.js`). The routes are in ground-zero
+//! `amplify/functions/identity-management/src/routes/*.routes.mjs`.
 
 use anyhow::{Context, Result};
 use reqwest::Method;
@@ -13,12 +15,14 @@ use crate::cli::{
     BudgetSubject, Confirm,
 };
 use crate::cmd::{seg, Runtime};
-use crate::http::ADMIN_QUERIES;
+use crate::http::{ADMIN_QUERIES, NOTIFICATIONS};
 use crate::output::{self, OutputFormat};
 
 const CHAT: &str = "chat";
 const ADMIN: &str = "admin";
-const NOTIFICATIONS: &str = "notifications";
+/// `/listUsers` and `/listGroups` return one Cognito page (at most 60, the
+/// most Cognito's ListUsers/ListGroups return) and no token for the next.
+const LIST_MAX: usize = 60;
 
 pub async fn run(rt: &Runtime, action: &AdminAction) -> Result<()> {
     match action {
@@ -44,42 +48,33 @@ fn confirm(confirm: Confirm, question: &str) -> Result<()> {
     crate::cmd::confirm(confirm.yes, question)
 }
 
-async fn require_admin_session(rt: &Runtime) -> Result<()> {
-    if rt.http.has_access_token().await {
-        return Ok(());
+/// `--limit` for the one-page lists, refused past what they can return.
+fn check_list_limit(limit: Option<usize>, what: &str) -> Result<()> {
+    match limit {
+        Some(limit) if limit > LIST_MAX => anyhow::bail!(
+            "the identity API lists at most {LIST_MAX} {what} and cannot page further; use --limit {LIST_MAX} or less"
+        ),
+        _ => Ok(()),
     }
-    anyhow::bail!(
-        "user admin needs a fresh sign-in (it uses a different token); run `gz auth login`"
-    )
 }
 
-fn page_query(limit: Option<usize>, token: Option<&str>) -> Vec<(String, String)> {
-    let mut query = Vec::new();
-    if let Some(limit) = limit {
-        query.push(("limit".to_string(), limit.to_string()));
-    }
-    if let Some(token) = token {
-        query.push(("token".to_string(), token.to_string()));
-    }
-    query
+/// The `token` query parameter the paged group routes read.
+fn token_query(token: Option<&str>) -> Vec<(String, String)> {
+    token
+        .map(|token| ("token".to_string(), token.to_string()))
+        .into_iter()
+        .collect()
 }
 
 async fn users(rt: &Runtime, action: &AdminUsersAction) -> Result<()> {
-    require_admin_session(rt).await?;
     let post = |path: &'static str, body: Value| rt.send(ADMIN_QUERIES, Method::POST, path, body);
     match action {
-        AdminUsersAction::List { next } => {
-            let value = rt
-                .http
-                .request_json(
-                    ADMIN_QUERIES,
-                    Method::GET,
-                    "/listUsers",
-                    &page_query(rt.limit, next.as_deref()),
-                    None,
-                )
-                .await?;
-            show_page(rt, &value, "Users", user_rows)
+        // Already flat rows: [{username, email, enabled, createdOn}]. `--limit`
+        // trims them here: the web sends no `limit`, and the route passes the
+        // query string's text straight to Cognito's numeric Limit.
+        AdminUsersAction::List => {
+            check_list_limit(rt.limit, "users")?;
+            rt.get(ADMIN_QUERIES, "/listUsers", &[]).await
         }
         AdminUsersAction::Get { username } => {
             let query = [("username".to_string(), username.clone())];
@@ -157,24 +152,21 @@ async fn users(rt: &Runtime, action: &AdminUsersAction) -> Result<()> {
 }
 
 async fn groups(rt: &Runtime, action: &AdminGroupsAction) -> Result<()> {
-    require_admin_session(rt).await?;
     match action {
-        AdminGroupsAction::List { next } => {
-            let value = rt
+        AdminGroupsAction::List => {
+            check_list_limit(rt.limit, "groups")?;
+            let names = rt
                 .http
-                .request_json(
-                    ADMIN_QUERIES,
-                    Method::GET,
-                    "/listGroups",
-                    &page_query(rt.limit, next.as_deref()),
-                    None,
-                )
+                .request_json(ADMIN_QUERIES, Method::GET, "/listGroups", &[], None)
                 .await?;
-            show_page(rt, &value, "Groups", group_rows)
+            if rt.format != OutputFormat::Table {
+                return rt.show(names).await;
+            }
+            rt.show(group_name_rows(&names)).await
         }
         AdminGroupsAction::Members { group, next } => {
             let mut query = vec![("groupname".to_string(), group.clone())];
-            query.extend(page_query(None, next.as_deref()));
+            query.extend(token_query(next.as_deref()));
             let value = rt
                 .http
                 .request_json(
@@ -253,6 +245,16 @@ fn user_row(user: &Value) -> Value {
     row.insert("site".into(), json!(attribute("custom:site")));
     row.insert("createdAt".into(), user["UserCreateDate"].clone());
     Value::Object(row)
+}
+
+/// `/listGroups` answers bare group names; one `name` row each.
+fn group_name_rows(names: &Value) -> Value {
+    let rows = names
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|name| json!({"name": name}));
+    Value::Array(rows.collect())
 }
 
 fn group_rows(groups: &Value) -> Value {
@@ -391,14 +393,25 @@ mod tests {
     }
 
     #[test]
-    fn page_query_only_sends_given_flags() {
-        assert!(page_query(None, None).is_empty());
+    fn group_names_become_name_rows() {
+        let rows = group_name_rows(&json!(["Admin", "analysts"]));
+        assert_eq!(rows, json!([{"name": "Admin"}, {"name": "analysts"}]));
+    }
+
+    #[test]
+    fn list_limit_is_capped_at_one_cognito_page() {
+        assert!(check_list_limit(None, "users").is_ok());
+        assert!(check_list_limit(Some(LIST_MAX), "users").is_ok());
+        let err = check_list_limit(Some(LIST_MAX + 1), "users").unwrap_err();
+        assert!(err.to_string().contains("at most 60 users"), "{err}");
+    }
+
+    #[test]
+    fn token_query_only_sends_a_given_token() {
+        assert!(token_query(None).is_empty());
         assert_eq!(
-            page_query(Some(10), Some("t")),
-            vec![
-                ("limit".to_string(), "10".to_string()),
-                ("token".to_string(), "t".to_string())
-            ]
+            token_query(Some("t")),
+            vec![("token".to_string(), "t".to_string())]
         );
     }
 

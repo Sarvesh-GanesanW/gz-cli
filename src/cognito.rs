@@ -1,6 +1,6 @@
 //! Cognito user-pool sign-in, the same way the Groundzero web app signs in:
-//! SRP password proof (USER_SRP_AUTH), an optional TOTP MFA step, and
-//! refresh-token renewal. The resulting ID token is what every Groundzero
+//! SRP password proof (USER_SRP_AUTH), the new-password step for invited
+//! users, an optional TOTP MFA step, and refresh-token renewal. The resulting ID token is what every Groundzero
 //! API accepts.
 
 use anyhow::{bail, Context, Result};
@@ -30,6 +30,11 @@ const N_HEX: &str = concat!(
 );
 const G: u32 = 2;
 const DERIVED_KEY_INFO: &[u8] = b"Caldera Derived Key";
+/// The user pool's password policy (ground-zero amplify/auth/cognito-config.ts),
+/// shown when Cognito refuses a new password.
+pub const PASSWORD_POLICY: &str = "Passwords need at least 12 characters, with an upper-case letter, a lower-case letter, a number and a symbol.";
+/// Cognito's prefix for user attributes in a new-password challenge.
+const USER_ATTRIBUTE_PREFIX: &str = "userAttributes.";
 
 /// The app-client settings needed to talk to a user pool.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -59,10 +64,8 @@ impl PoolConfig {
 
 #[derive(Debug, Clone)]
 pub struct Tokens {
+    /// Every Groundzero gateway's Cognito authorizer takes this one.
     pub id_token: String,
-    /// Only the AdminQueries gateway wants this one (scope
-    /// `aws.cognito.signin.user.admin`); everything else takes the ID token.
-    pub access_token: Option<String>,
     /// Absent on refresh: Cognito keeps the original refresh token valid.
     pub refresh_token: Option<String>,
     pub expires_in: i64,
@@ -72,6 +75,18 @@ pub struct Tokens {
 pub enum Step {
     Done(Tokens),
     NeedsMfa { session: String, username: String },
+    NeedsNewPassword(NewPasswordChallenge),
+}
+
+/// Cognito's NEW_PASSWORD_REQUIRED step: an invited user signed in with the
+/// temporary password and must choose their own.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NewPasswordChallenge {
+    session: String,
+    username: String,
+    /// Attributes the pool requires that the account has no value for yet
+    /// (names without Cognito's `userAttributes.` prefix).
+    pub required_attributes: Vec<String>,
 }
 
 async fn call(
@@ -103,13 +118,20 @@ fn cognito_error(value: &Value) -> String {
     let kind = value["__type"].as_str().unwrap_or("Error");
     let kind = kind.rsplit('#').next().unwrap_or(kind);
     let message = value["message"].as_str().unwrap_or("sign-in failed");
+    let lowered = message.to_lowercase();
     match kind {
+        "NotAuthorizedException" | "UserNotFoundException" if lowered.contains("refresh token") => {
+            "session expired; run `gz auth login`".to_string()
+        }
+        // A challenge session (new password, MFA) lasts a few minutes.
+        "NotAuthorizedException" if lowered.contains("session") => {
+            "this sign-in step expired; run `gz auth login` again".to_string()
+        }
         "NotAuthorizedException" | "UserNotFoundException" => {
-            if message.to_lowercase().contains("refresh token") {
-                "session expired; run `gz auth login`".to_string()
-            } else {
-                "incorrect username or password".to_string()
-            }
+            "incorrect username or password".to_string()
+        }
+        "InvalidPasswordException" => {
+            format!("{}. {PASSWORD_POLICY}", message.trim_end_matches('.'))
         }
         "CodeMismatchException" => "incorrect MFA code".to_string(),
         "ExpiredCodeException" => "MFA code expired; use the next one".to_string(),
@@ -209,25 +231,89 @@ pub async fn answer_mfa(
     .await?;
     match next_step(&reply, username)? {
         Step::Done(tokens) => Ok(tokens),
-        Step::NeedsMfa { .. } => bail!("MFA was not accepted"),
+        Step::NeedsMfa { .. } | Step::NeedsNewPassword(_) => bail!("MFA was not accepted"),
     }
+}
+
+/// Answers the new-password step with the user's chosen password and the
+/// attributes the challenge asked for. Returns tokens, or the MFA step.
+pub async fn answer_new_password(
+    http: &reqwest::Client,
+    pool: &PoolConfig,
+    challenge: &NewPasswordChallenge,
+    new_password: &str,
+    attributes: &[(String, String)],
+) -> Result<Step> {
+    let body = new_password_response(pool, challenge, new_password, attributes);
+    let reply = call(http, pool, "RespondToAuthChallenge", body).await?;
+    match next_step(&reply, &challenge.username)? {
+        Step::NeedsNewPassword(_) => {
+            bail!("the new password was not accepted; run `gz auth login` again")
+        }
+        step => Ok(step),
+    }
+}
+
+fn new_password_response(
+    pool: &PoolConfig,
+    challenge: &NewPasswordChallenge,
+    new_password: &str,
+    attributes: &[(String, String)],
+) -> Value {
+    let mut responses = serde_json::Map::new();
+    responses.insert("USERNAME".into(), json!(challenge.username));
+    responses.insert("NEW_PASSWORD".into(), json!(new_password));
+    for (name, value) in attributes {
+        responses.insert(format!("{USER_ATTRIBUTE_PREFIX}{name}"), json!(value));
+    }
+    json!({
+        "ChallengeName": "NEW_PASSWORD_REQUIRED",
+        "ClientId": pool.client_id,
+        "Session": challenge.session,
+        "ChallengeResponses": responses,
+    })
+}
+
+/// The challenge's `requiredAttributes`: a JSON array, sent as a string,
+/// of names like `userAttributes.name`.
+fn required_attributes(params: &Value) -> Result<Vec<String>> {
+    let Some(text) = params["requiredAttributes"].as_str() else {
+        return Ok(Vec::new());
+    };
+    let names: Vec<String> = serde_json::from_str(text)
+        .with_context(|| format!("unreadable requiredAttributes in the sign-in reply: {text}"))?;
+    Ok(names
+        .into_iter()
+        .map(|name| {
+            name.strip_prefix(USER_ATTRIBUTE_PREFIX)
+                .map(str::to_string)
+                .unwrap_or(name)
+        })
+        .collect())
 }
 
 fn next_step(reply: &Value, username: &str) -> Result<Step> {
     if let Some(result) = reply.get("AuthenticationResult") {
         return parse_tokens(result).map(Step::Done);
     }
+    let params = &reply["ChallengeParameters"];
+    let challenge_user = params["USER_ID_FOR_SRP"]
+        .as_str()
+        .unwrap_or(username)
+        .to_string();
     match reply["ChallengeName"].as_str() {
         Some("SOFTWARE_TOKEN_MFA") => Ok(Step::NeedsMfa {
             session: reply["Session"].as_str().unwrap_or_default().to_string(),
-            username: reply["ChallengeParameters"]["USER_ID_FOR_SRP"]
-                .as_str()
-                .unwrap_or(username)
-                .to_string(),
+            username: challenge_user,
         }),
-        Some("NEW_PASSWORD_REQUIRED") => {
-            bail!("this account needs a new password; sign in to the web app once first")
-        }
+        Some("NEW_PASSWORD_REQUIRED") => Ok(Step::NeedsNewPassword(NewPasswordChallenge {
+            session: reply["Session"]
+                .as_str()
+                .context("the new-password step came without a session")?
+                .to_string(),
+            username: challenge_user,
+            required_attributes: required_attributes(params)?,
+        })),
         Some("MFA_SETUP") => bail!("MFA isn't set up yet; finish setup in the web app first"),
         Some(other) => bail!("unsupported sign-in step: {other}"),
         None => bail!("sign-in reply had no tokens"),
@@ -272,7 +358,6 @@ fn parse_tokens(result: &Value) -> Result<Tokens> {
         .to_string();
     Ok(Tokens {
         id_token,
-        access_token: result["AccessToken"].as_str().map(str::to_string),
         refresh_token: result["RefreshToken"].as_str().map(str::to_string),
         expires_in: result["ExpiresIn"].as_i64().unwrap_or(3600),
     })
@@ -436,6 +521,101 @@ mod tests {
             "message": "User pool client 1qbd43 does not exist."
         });
         assert!(cognito_error(&reply).contains("run `gz auth login`"));
+    }
+
+    fn pool() -> PoolConfig {
+        PoolConfig {
+            pool_id: "ap-south-1_Ab1".into(),
+            client_id: "cid42".into(),
+        }
+    }
+
+    #[test]
+    fn invited_users_get_the_new_password_step_with_its_required_attributes() {
+        let reply = json!({
+            "ChallengeName": "NEW_PASSWORD_REQUIRED",
+            "Session": "sess-1",
+            "ChallengeParameters": {
+                "USER_ID_FOR_SRP": "ana-id",
+                "requiredAttributes": "[\"userAttributes.name\",\"userAttributes.custom:team\"]",
+                "userAttributes": "{\"email\":\"ana@x.test\"}"
+            }
+        });
+        let Ok(Step::NeedsNewPassword(challenge)) = next_step(&reply, "ana") else {
+            panic!("expected the new-password step");
+        };
+        assert_eq!(
+            challenge,
+            NewPasswordChallenge {
+                session: "sess-1".into(),
+                username: "ana-id".into(),
+                required_attributes: vec!["name".into(), "custom:team".into()],
+            }
+        );
+    }
+
+    #[test]
+    fn new_password_step_without_required_attributes_needs_none() {
+        let reply = json!({
+            "ChallengeName": "NEW_PASSWORD_REQUIRED",
+            "Session": "s",
+            "ChallengeParameters": {"requiredAttributes": "[]"}
+        });
+        let Ok(Step::NeedsNewPassword(challenge)) = next_step(&reply, "bo") else {
+            panic!("expected the new-password step");
+        };
+        assert!(challenge.required_attributes.is_empty());
+        assert_eq!(challenge.username, "bo");
+    }
+
+    #[test]
+    fn new_password_answer_carries_the_session_password_and_attributes() {
+        let challenge = NewPasswordChallenge {
+            session: "sess-1".into(),
+            username: "ana-id".into(),
+            required_attributes: vec!["name".into()],
+        };
+        let body = new_password_response(
+            &pool(),
+            &challenge,
+            "N3w-Passw0rd!",
+            &[("name".into(), "Ana".into())],
+        );
+        assert_eq!(
+            body,
+            json!({
+                "ChallengeName": "NEW_PASSWORD_REQUIRED",
+                "ClientId": "cid42",
+                "Session": "sess-1",
+                "ChallengeResponses": {
+                    "USERNAME": "ana-id",
+                    "NEW_PASSWORD": "N3w-Passw0rd!",
+                    "userAttributes.name": "Ana"
+                }
+            })
+        );
+    }
+
+    #[test]
+    fn a_refused_new_password_shows_the_policy() {
+        let reply = json!({
+            "__type": "InvalidPasswordException",
+            "message": "Password does not conform to policy: Password not long enough"
+        });
+        let text = cognito_error(&reply);
+        assert!(text.starts_with("Password does not conform"), "{text}");
+        assert!(text.contains("at least 12 characters"), "{text}");
+    }
+
+    #[test]
+    fn an_expired_challenge_session_is_not_a_wrong_password() {
+        let reply = json!({
+            "__type": "NotAuthorizedException",
+            "message": "Invalid session for the user, session is expired."
+        });
+        assert!(cognito_error(&reply).contains("expired; run `gz auth login` again"));
+        let wrong = json!({"__type": "NotAuthorizedException", "message": "Incorrect username or password."});
+        assert_eq!(cognito_error(&wrong), "incorrect username or password");
     }
 
     #[test]

@@ -1,10 +1,12 @@
+use std::io::{BufRead, IsTerminal};
+
 use anyhow::{Context, Result};
 use serde_json::json;
 
 use crate::apikey::{self, KeySource};
 use crate::cli::AuthAction;
 use crate::cmd::{prompt_line, Runtime};
-use crate::cognito::{self, Step};
+use crate::cognito::{self, NewPasswordChallenge, PoolConfig, Step};
 use crate::config::{self, load_config, redact_token, save_config};
 use crate::oauth;
 use crate::output::{self, OutputFormat};
@@ -53,19 +55,8 @@ async fn login(
         anyhow::bail!("a username is required");
     }
     let password = read_password(password_stdin)?;
-    let tokens = match cognito::sign_in(http, &pool, &username, &password).await? {
-        Step::Done(tokens) => tokens,
-        Step::NeedsMfa {
-            session,
-            username: srp_user,
-        } => {
-            let code = match mfa_code {
-                Some(code) => code,
-                None => prompt_line("Authenticator code: ")?,
-            };
-            cognito::answer_mfa(http, &pool, &session, &srp_user, code.trim()).await?
-        }
-    };
+    let first = cognito::sign_in(http, &pool, &username, &password).await?;
+    let tokens = finish_sign_in(http, &pool, first, password_stdin, mfa_code).await?;
 
     let name = resolved.profile_name.clone();
     let mut config = load_config()?;
@@ -73,7 +64,6 @@ async fn login(
     entry.token = Some(tokens.id_token);
     entry.expires_at = Some(config::now_unix() + tokens.expires_in);
     entry.refresh_token = tokens.refresh_token;
-    entry.access_token = tokens.access_token;
     entry.username = Some(username.clone());
     entry.cognito_pool_id = Some(pool.pool_id);
     entry.cognito_client_id = Some(pool.client_id);
@@ -87,6 +77,107 @@ async fn login(
         web_url.trim_start_matches("https://")
     ));
     Ok(())
+}
+
+/// Answers whatever Cognito asks after the password: a new password for an
+/// invited user (whose next step may be MFA), then the authenticator code.
+async fn finish_sign_in(
+    http: &reqwest::Client,
+    pool: &PoolConfig,
+    first: Step,
+    password_stdin: bool,
+    mfa_code: Option<String>,
+) -> Result<cognito::Tokens> {
+    let step = match first {
+        Step::NeedsNewPassword(challenge) => {
+            let (new_password, attributes) = new_password_answers(&challenge, password_stdin)?;
+            cognito::answer_new_password(http, pool, &challenge, &new_password, &attributes).await?
+        }
+        step => step,
+    };
+    match step {
+        Step::Done(tokens) => Ok(tokens),
+        Step::NeedsMfa { session, username } => {
+            let code = match mfa_code {
+                Some(code) => code,
+                None => prompt_line("Authenticator code: ")?,
+            };
+            cognito::answer_mfa(http, pool, &session, &username, code.trim()).await
+        }
+        Step::NeedsNewPassword(_) => anyhow::bail!("Cognito asked for a new password twice"),
+    }
+}
+
+/// The new password (typed twice) and the attributes the challenge requires.
+fn new_password_answers(
+    challenge: &NewPasswordChallenge,
+    password_stdin: bool,
+) -> Result<(String, Vec<(String, String)>)> {
+    let typed = !password_stdin && std::io::stdin().is_terminal();
+    let new_password = if typed {
+        output::info(&format!(
+            "This account must set a new password. {}",
+            cognito::PASSWORD_POLICY
+        ));
+        prompt_new_password()?
+    } else {
+        new_password_from_lines(&mut std::io::stdin().lock())?
+    };
+    let attributes = challenge
+        .required_attributes
+        .iter()
+        .map(|name| {
+            let value = prompt_line(&format!("{name}: "))?;
+            if value.is_empty() {
+                anyhow::bail!("the site requires {name} to finish signing in");
+            }
+            Ok((name.clone(), value))
+        })
+        .collect::<Result<_>>()?;
+    Ok((new_password, attributes))
+}
+
+/// Asks for the new password twice without echo, again if the two differ.
+fn prompt_new_password() -> Result<String> {
+    const ATTEMPTS: usize = 3;
+    for _ in 0..ATTEMPTS {
+        let first =
+            rpassword::prompt_password("New password: ").context("cannot read the new password")?;
+        let again = rpassword::prompt_password("Repeat new password: ")
+            .context("cannot read the new password")?;
+        if first.is_empty() {
+            output::warn("the new password cannot be empty");
+        } else if first != again {
+            output::warn("the two passwords differ; try again");
+        } else {
+            return Ok(first);
+        }
+    }
+    anyhow::bail!("no new password set; run `gz auth login` again")
+}
+
+/// The new password from the two lines after the temporary one
+/// (`--password-stdin`, or piped input).
+fn new_password_from_lines(lines: &mut impl BufRead) -> Result<String> {
+    let mut next = || -> Result<Option<String>> {
+        let mut line = String::new();
+        let read = lines
+            .read_line(&mut line)
+            .context("cannot read the new password from stdin")?;
+        Ok((read > 0).then(|| line.trim_end_matches(['\r', '\n']).to_string()))
+    };
+    let (Some(first), Some(again)) = (next()?, next()?) else {
+        anyhow::bail!(
+            "this account must set a new password: send the temporary password, then the new password twice, one per line"
+        );
+    };
+    if first.is_empty() {
+        anyhow::bail!("the new password cannot be empty");
+    }
+    if first != again {
+        anyhow::bail!("the two new passwords on stdin differ");
+    }
+    Ok(first)
 }
 
 fn prompt_with_default(label: &str, current: Option<&str>) -> Result<String> {
@@ -109,7 +200,6 @@ fn read_password(from_stdin: bool) -> Result<String> {
 /// Prompts without echo on a terminal, else reads one line from stdin.
 /// Secrets never come from argv, where other processes can see them.
 fn read_secret(label: &str, from_stdin: bool) -> Result<String> {
-    use std::io::{BufRead, IsTerminal};
     if !from_stdin && std::io::stdin().is_terminal() {
         return rpassword::prompt_password(format!("{label}: "))
             .with_context(|| format!("cannot read {}", label.to_lowercase()));
@@ -321,6 +411,31 @@ async fn mcp_token(rt: &Runtime, write: bool, no_open: bool, port: u16) -> Resul
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reads_the_new_password_from_the_next_two_lines() {
+        let mut input = std::io::Cursor::new("N3w-Passw0rd!\nN3w-Passw0rd!\nAna\n");
+        assert_eq!(
+            new_password_from_lines(&mut input).unwrap(),
+            "N3w-Passw0rd!"
+        );
+    }
+
+    #[test]
+    fn a_missing_new_password_on_stdin_says_what_to_send() {
+        let mut input = std::io::Cursor::new("");
+        let err = new_password_from_lines(&mut input).unwrap_err().to_string();
+        assert!(err.contains("new password twice"), "{err}");
+        let mut once = std::io::Cursor::new("N3w-Passw0rd!\n");
+        assert!(new_password_from_lines(&mut once).is_err());
+    }
+
+    #[test]
+    fn differing_new_passwords_on_stdin_are_refused() {
+        let mut input = std::io::Cursor::new("N3w-Passw0rd!\nN3w-Passw0rd?\n");
+        let err = new_password_from_lines(&mut input).unwrap_err().to_string();
+        assert!(err.contains("differ"), "{err}");
+    }
 
     #[test]
     fn describes_expiry_in_words() {

@@ -7,6 +7,9 @@ use directories::ProjectDirs;
 use serde::{Deserialize, Serialize};
 
 pub const DEFAULT_DOMAIN: &str = "groundzero.cloud";
+/// The site name the backends give the admin console (`AdminSiteName` in
+/// the Amplify common layer, `ADMIN_SITE_NAME` in Site Manager).
+const ADMIN_SITE: &str = "admin";
 
 /// EKS provider slug per service, mirroring the frontend's generateAdminEKSURL
 /// call sites. `None` means no verified public hostname exists (Amplify
@@ -64,9 +67,6 @@ pub struct Profile {
     pub expires_at: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub refresh_token: Option<String>,
-    /// Cognito access token, sent only to the AdminQueries gateway.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub access_token: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub username: Option<String>,
     /// Cognito user pool and web app client, discovered from the web app at login.
@@ -163,7 +163,6 @@ impl Profile {
         self.token = None;
         self.expires_at = None;
         self.refresh_token = None;
-        self.access_token = None;
     }
 }
 
@@ -177,7 +176,21 @@ pub struct Config {
     pub unknown: toml::Table,
 }
 
+/// Profile settings older gz builds wrote and no build reads any more.
+/// Unknown settings are otherwise kept (see `Profile::unknown`), but these
+/// hold credentials, so they go: the Cognito access token, which only the
+/// Identity gateway took before Gen2's authorizer moved to the ID token.
+const RETIRED_PROFILE_KEYS: &[&str] = &["access_token"];
+
 impl Config {
+    fn drop_retired_settings(&mut self) {
+        for profile in self.profiles.values_mut() {
+            for key in RETIRED_PROFILE_KEYS {
+                profile.unknown.remove(*key);
+            }
+        }
+    }
+
     pub fn active_name(&self, override_name: Option<&str>) -> String {
         if let Some(name) = override_name {
             return name.to_string();
@@ -245,7 +258,10 @@ pub fn load_config() -> Result<Config> {
     if text.trim().is_empty() {
         return Ok(Config::default());
     }
-    toml::from_str(&text).with_context(|| format!("cannot parse {}", path.display()))
+    let mut config: Config =
+        toml::from_str(&text).with_context(|| format!("cannot parse {}", path.display()))?;
+    config.drop_retired_settings();
+    Ok(config)
 }
 
 pub fn save_config(config: &Config) -> Result<PathBuf> {
@@ -375,6 +391,16 @@ impl Resolved {
         Some(format!(
             "https://{}.{}.{}",
             self.site()?,
+            self.client()?,
+            self.domain()
+        ))
+    }
+
+    /// The admin console's address, `https://admin.{client}.{domain}`: the
+    /// `Origin` for calls the web makes only from the admin console.
+    pub fn admin_console_url(&self) -> Option<String> {
+        Some(format!(
+            "https://{ADMIN_SITE}.{}.{}",
             self.client()?,
             self.domain()
         ))

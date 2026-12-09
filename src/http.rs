@@ -30,6 +30,8 @@ const WARM_TIMEOUT: Duration = Duration::from_secs(5);
 const HEALTH_PATH: &str = "/health";
 /// The Cognito user-admin gateway (users, groups) discovered from the web app.
 pub const ADMIN_QUERIES: &str = "adminqueries";
+/// The sender-email gateway, called only from the admin console.
+pub const NOTIFICATIONS: &str = "notifications";
 
 /// The signed-in session. Shared so the TUI's parallel requests refresh once.
 #[derive(Debug)]
@@ -37,7 +39,6 @@ struct Session {
     token: Option<String>,
     expires_at: Option<i64>,
     refresh_token: Option<String>,
-    access_token: Option<String>,
     pool: Option<PoolConfig>,
     /// Only tokens loaded from the config file are refreshed and saved back.
     from_config: bool,
@@ -106,7 +107,6 @@ impl ApiClient {
             token: resolved.token(),
             expires_at: resolved.profile.expires_at,
             refresh_token: resolved.profile.refresh_token.clone(),
-            access_token: resolved.profile.access_token.clone(),
             pool: resolved.profile.pool(),
             from_config: resolved.token_source == "config",
             refresh_failed: false,
@@ -148,11 +148,6 @@ impl ApiClient {
 
     pub fn raw(&self) -> &reqwest::Client {
         &self.client
-    }
-
-    /// Whether this session can call the AdminQueries gateway.
-    pub async fn has_access_token(&self) -> bool {
-        self.session.lock().await.access_token.is_some()
     }
 
     /// The Cognito refresh token; chat runs forward it so long tool calls
@@ -202,7 +197,6 @@ impl ApiClient {
     fn keep_refreshed(&self, session: &mut Session, tokens: &cognito::Tokens) {
         let expires_at = config::now_unix() + tokens.expires_in;
         session.token = Some(tokens.id_token.clone());
-        session.access_token = tokens.access_token.clone();
         session.expires_at = Some(expires_at);
         if let Err(err) = persist_refresh(&self.resolved.profile_name, tokens, expires_at) {
             crate::output::warn(&format!(
@@ -243,7 +237,7 @@ impl ApiClient {
 
     /// The `Authorization` value for one request: an API key where the route
     /// accepts it and the key should win (see `apikey::choose`), else the raw
-    /// ID token — or the Cognito access token for AdminQueries.
+    /// ID token, which every gateway's Cognito authorizer takes.
     async fn authorization(
         &self,
         service: &str,
@@ -266,21 +260,13 @@ impl ApiClient {
                 }
                 Ok(key.map(|(key, _)| format!("Bearer {key}")))
             }
-            Credential::User => {
-                let Some(id_token) = self.token().await else {
-                    return Ok(None);
-                };
-                Ok(match service {
-                    ADMIN_QUERIES => self.session.lock().await.access_token.clone(),
-                    _ => Some(id_token),
-                })
-            }
+            Credential::User => Ok(self.token().await),
         }
     }
 
     /// Headers the web app sends: the credential (see `authorization`), the
-    /// tenant site as `Origin` + `gz-site`, and the lakehouse provider's
-    /// `x-access-type: web` marker.
+    /// calling page's `Origin` and site (see [`page_headers`]), and the
+    /// lakehouse provider's `x-access-type: web` marker.
     async fn authed(
         &self,
         service: &str,
@@ -293,11 +279,8 @@ impl ApiClient {
         if let Some(value) = self.authorization(service, method, url, path).await? {
             request = request.header("Authorization", value);
         }
-        if let Some(origin) = self.resolved.web_url() {
-            request = request.header("Origin", origin);
-        }
-        if let Some(site) = self.resolved.site() {
-            request = request.header("gz-site", site);
+        for (name, value) in page_headers(&self.resolved, service, path) {
+            request = request.header(name, value);
         }
         if service == "lakehouse" {
             request = request.header("x-access-type", "web");
@@ -724,11 +707,52 @@ fn path_of(url: &str) -> &str {
     path.split('?').next().unwrap_or(path)
 }
 
+/// Whether the web app makes this call from the admin console
+/// (`admin.{client}.{domain}`) rather than from a tenant site. The backends
+/// read the site from the `Origin` subdomain: notification-manager answers
+/// 403 to any site but `admin` (functions/notification-manager/src/app.mjs),
+/// and Site Manager reads the site list and the client's bill from the
+/// central databases only for the admin site (site-manager
+/// middlewares/client_db.py). The web makes these calls from
+/// pages/Utils/notificationUtils.js, adminUtils.js `getAdminSites` and
+/// billingUtils.js.
+fn is_admin_console_call(service: &str, path: &str) -> bool {
+    let path = path.split('?').next().unwrap_or(path);
+    let under = |root: &str| {
+        path.strip_prefix(root)
+            .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+    };
+    match service {
+        NOTIFICATIONS => true,
+        "admin" => under("/admin/site") || under("/admin/client"),
+        _ => false,
+    }
+}
+
+/// `Origin` and `gz-site` as the calling page would send them. A tenant page
+/// sends its own site. The admin console sends its own origin and no
+/// `gz-site`, as the web does for these calls: given one, Site Manager would
+/// read that site's database instead of the central one.
+fn page_headers(resolved: &Resolved, service: &str, path: &str) -> Vec<(&'static str, String)> {
+    if is_admin_console_call(service, path) {
+        if let Some(console) = resolved.admin_console_url() {
+            return vec![("Origin", console)];
+        }
+    }
+    let mut headers = Vec::new();
+    if let Some(origin) = resolved.web_url() {
+        headers.push(("Origin", origin));
+    }
+    if let Some(site) = resolved.site() {
+        headers.push(("gz-site", site));
+    }
+    headers
+}
+
 fn persist_refresh(profile: &str, tokens: &cognito::Tokens, expires_at: i64) -> Result<()> {
     let mut config = config::load_config()?;
     let entry = config.profile_mut(profile);
     entry.token = Some(tokens.id_token.clone());
-    entry.access_token = tokens.access_token.clone();
     entry.expires_at = Some(expires_at);
     if let Some(refresh) = &tokens.refresh_token {
         entry.refresh_token = Some(refresh.clone());
@@ -923,6 +947,54 @@ mod tests {
     }
 
     #[test]
+    fn admin_console_calls_are_the_ones_the_web_makes_from_the_console() {
+        for (service, path) in [
+            (NOTIFICATIONS, "/notification/identity/list"),
+            ("admin", "/admin/site"),
+            ("admin", "/admin/site/7"),
+            ("admin", "/admin/client"),
+            ("admin", "/admin/client/bill"),
+            ("admin", "/admin/site?x=1"),
+        ] {
+            assert!(is_admin_console_call(service, path), "{service} {path}");
+        }
+        for (service, path) in [
+            ("admin", "/admin/siteSetting/theme"),
+            ("admin", "/admin/git-repositories"),
+            ("chat", "/admin/chat-budgets/acme/user"),
+            (ADMIN_QUERIES, "/listUsers"),
+        ] {
+            assert!(!is_admin_console_call(service, path), "{service} {path}");
+        }
+    }
+
+    #[test]
+    fn admin_console_calls_send_the_console_origin_and_no_site() {
+        let mut resolved = config::resolve(&config::Config::default(), Some("t"), None, None);
+        resolved.profile.client = Some("stage".into());
+        resolved.profile.domain = Some("example.test".into());
+        resolved.profile.site = Some("acme".into());
+        let env_overrides = ["GZ_SITE", "GZ_CLIENT", "GZ_DOMAIN", "GZ_WEB_URL"];
+        if env_overrides
+            .iter()
+            .any(|var| std::env::var_os(var).is_some())
+        {
+            return;
+        }
+        assert_eq!(
+            page_headers(&resolved, NOTIFICATIONS, "/notification/identity/list"),
+            vec![("Origin", "https://admin.stage.example.test".to_string())]
+        );
+        assert_eq!(
+            page_headers(&resolved, "admin", "/admin/siteSetting/theme"),
+            vec![
+                ("Origin", "https://acme.stage.example.test".to_string()),
+                ("gz-site", "acme".to_string()),
+            ]
+        );
+    }
+
+    #[test]
     fn caller_progress_hides_request_spinners_on_every_clone_until_dropped() {
         let http = table_client();
         let lakehouse_copy = http.clone();
@@ -943,7 +1015,6 @@ mod tests {
             token: Some("t".into()),
             expires_at,
             refresh_token: Some("r".into()),
-            access_token: None,
             pool: None,
             from_config,
             refresh_failed,

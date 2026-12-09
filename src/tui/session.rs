@@ -21,21 +21,16 @@ pub fn is_admin() -> bool {
     ADMIN.load(Ordering::Relaxed)
 }
 
-/// The web's rule (`auth/helper/isAdmin.js`): the access token's
-/// `cognito:groups` holds a group named like the client, ignoring case.
-/// The ID token carries the same claim, so it is the fallback.
+/// The web's rule (`auth/helper/isAdmin.js`): the token's `cognito:groups`
+/// holds a group named like the client, ignoring case. The web reads the
+/// access token; the ID token gz keeps carries the same claim.
 pub fn admin_in(resolved: &Resolved) -> bool {
-    let Some(client) = resolved.client() else {
+    let (Some(client), Some(token)) = (resolved.client(), &resolved.profile.token) else {
         return false;
     };
-    [&resolved.profile.access_token, &resolved.profile.token]
-        .into_iter()
-        .flatten()
-        .any(|token| {
-            token_groups(token)
-                .iter()
-                .any(|group| group.eq_ignore_ascii_case(&client))
-        })
+    token_groups(token)
+        .iter()
+        .any(|group| group.eq_ignore_ascii_case(&client))
 }
 
 /// The `cognito:groups` claim of a JWT, without verifying it: the server
@@ -76,7 +71,7 @@ mod tests {
         let config = crate::config::Config::default();
         let mut resolved = crate::config::resolve(&config, Some("t"), None, None);
         resolved.profile.client = Some("Acme".into());
-        resolved.profile.access_token = Some(token);
+        resolved.profile.token = Some(token);
         resolved
     }
 

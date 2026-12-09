@@ -387,24 +387,42 @@ fn stub_server(reply: &'static str) -> (u16, std::thread::JoinHandle<String>) {
 
 /// A signed-in profile pointing every service at the stub.
 fn signed_in_profile(name: &str, port: u16) -> Command {
+    signed_in_profile_with(name, port, "")
+}
+
+/// [`signed_in_profile`] plus extra profile lines.
+fn signed_in_profile_with(name: &str, port: u16, extra: &str) -> Command {
     let mut cmd = gz();
     let dir = temp_config(&mut cmd, name);
     std::fs::create_dir_all(dir.join("gz")).unwrap();
     std::fs::write(
         dir.join("gz/config.toml"),
         format!(
-            "current_profile = \"smoke-test-profile\"\n\n[profiles.smoke-test-profile]\nhost = \"http://127.0.0.1:{port}\"\nsite = \"acme\"\ntoken = \"id-token\"\naccess_token = \"access-token\"\n"
+            "current_profile = \"smoke-test-profile\"\n\n[profiles.smoke-test-profile]\nhost = \"http://127.0.0.1:{port}\"\nsite = \"acme\"\ntoken = \"id-token\"\n{extra}"
         ),
     )
     .unwrap();
     cmd
 }
 
+/// A signed-in profile on client `stage` at `example.test`, site `acme`,
+/// every service at the stub.
+fn tenant_profile(name: &str, port: u16) -> Command {
+    signed_in_profile_with(
+        name,
+        port,
+        "client = \"stage\"\ndomain = \"example.test\"\n",
+    )
+}
+
 #[test]
-fn user_admin_sends_the_access_token() {
-    let (port, server) = stub_server(r#"{"Users":[{"Username":"ana","Enabled":true}]}"#);
+fn user_admin_sends_the_id_token_and_reads_flat_users() {
+    // identity-management users.routes.mjs `/listUsers`: flat rows, no page token.
+    let (port, server) = stub_server(
+        r#"[{"username":"ana","email":"ana@x.test","enabled":true,"createdOn":"2026-12-01T00:00:00.000Z"},{"username":"bo","email":"bo@x.test","enabled":false,"createdOn":"2026-12-02T00:00:00.000Z"}]"#,
+    );
     let out = signed_in_profile("admin", port)
-        .args(["--json", "admin", "users", "list", "--limit", "5"])
+        .args(["admin", "users", "list", "--limit", "5"])
         .output()
         .unwrap();
     assert!(
@@ -413,8 +431,143 @@ fn user_admin_sends_the_access_token() {
         String::from_utf8_lossy(&out.stderr)
     );
     let head = server.join().unwrap();
-    assert!(head.starts_with("get /listusers?limit=5 "), "{head}");
-    assert!(head.contains("authorization: access-token\r\n"), "{head}");
+    assert!(head.starts_with("get /listusers "), "{head}");
+    assert!(head.contains("authorization: id-token\r\n"), "{head}");
+    let table = String::from_utf8_lossy(&out.stdout);
+    for cell in ["ana@x.test", "bo@x.test"] {
+        assert!(table.contains(cell), "{table}");
+    }
+}
+
+#[test]
+fn user_admin_works_on_a_profile_saved_without_an_access_token() {
+    let (port, server) = stub_server(r#"{"Username":"ana","UserAttributes":[]}"#);
+    let out = signed_in_profile("admin-get", port)
+        .args(["--json", "admin", "users", "get", "ana"])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let head = server.join().unwrap();
+    assert!(head.starts_with("get /getuser?username=ana "), "{head}");
+    assert!(head.contains("authorization: id-token\r\n"), "{head}");
+}
+
+#[test]
+fn user_admin_list_refuses_a_limit_past_one_cognito_page() {
+    let out = signed_in_profile("admin-limit", 9)
+        .args(["admin", "users", "list", "--limit", "61"])
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(err.contains("at most 60 users"), "{err}");
+}
+
+#[test]
+fn group_list_reads_bare_group_names() {
+    // identity-management groups.routes.mjs `/listGroups`: an array of names.
+    let (port, server) = stub_server(r#"["Admin","analysts"]"#);
+    let out = signed_in_profile("groups", port)
+        .args(["admin", "groups", "list"])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let head = server.join().unwrap();
+    assert!(head.starts_with("get /listgroups "), "{head}");
+    let table = String::from_utf8_lossy(&out.stdout);
+    for name in ["Admin", "analysts"] {
+        assert!(table.contains(name), "{table}");
+    }
+}
+
+#[test]
+fn sender_emails_come_from_the_admin_console() {
+    let (port, server) = stub_server(r#"[]"#);
+    let out = tenant_profile("emails", port)
+        .args(["--json", "admin", "emails", "list"])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let head = server.join().unwrap();
+    assert!(
+        head.starts_with("get /notification/identity/list "),
+        "{head}"
+    );
+    assert!(
+        head.contains("origin: https://admin.stage.example.test\r\n"),
+        "{head}"
+    );
+    assert!(!head.contains("gz-site:"), "{head}");
+}
+
+#[test]
+fn the_bill_comes_from_the_admin_console() {
+    let (port, server) = stub_server(r#"{"bill":[]}"#);
+    let out = tenant_profile("bill", port)
+        .args([
+            "--json", "admin", "billing", "--year", "2026", "--month", "11",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let head = server.join().unwrap();
+    assert!(head.starts_with("post /admin/client/bill "), "{head}");
+    assert!(
+        head.contains("origin: https://admin.stage.example.test\r\n"),
+        "{head}"
+    );
+}
+
+#[test]
+fn site_settings_stay_on_the_tenant_site() {
+    let (port, server) = stub_server(r#"{}"#);
+    let out = tenant_profile("site-setting", port)
+        .args(["--json", "sites", "get", "theme"])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let head = server.join().unwrap();
+    assert!(head.starts_with("get /admin/sitesetting/theme "), "{head}");
+    assert!(
+        head.contains("origin: https://acme.stage.example.test\r\n"),
+        "{head}"
+    );
+    assert!(head.contains("gz-site: acme\r\n"), "{head}");
+}
+
+#[test]
+fn request_takes_gen2_gateway_names() {
+    let (port, server) = stub_server(r#"{}"#);
+    let out = signed_in_profile("request-gen2", port)
+        .args(["--json", "request", "projects", "GET", "/projects"])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(server.join().unwrap().starts_with("get /projects "));
 }
 
 #[test]

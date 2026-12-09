@@ -7,7 +7,12 @@ use crate::cmd::{merge_body, parse_query, prompt_line, read_data_arg, seg, Runti
 use crate::config::{self, load_config, redact_token, save_config};
 use crate::http::parse_method;
 use crate::output::{self, OutputFormat};
+use crate::webapp;
 
+/// Every service `gz request` can call, by gz key. The Amplify gateways are
+/// the site's REST APIs (ground-zero `amplify/backend.ts` outputs); where
+/// Gen2 named one differently, `gz request` takes that name too (see
+/// [`webapp::service_key`]). The `sockets` API is a WebSocket, so it is not here.
 pub(crate) const SERVICES: &[(&str, &str)] = &[
     ("auth", "Sign-in host for MCP tokens"),
     ("lakehouse", "Lakehouse provider"),
@@ -15,9 +20,9 @@ pub(crate) const SERVICES: &[(&str, &str)] = &[
     ("files", "File manager"),
     ("agents", "Agent builder"),
     ("chat", "Chat"),
-    ("data", "Data provider gateway"),
+    ("data", "Data provider gateway (Gen2: dataSource)"),
     ("mlops", "MLOps gateway"),
-    ("etlprojects", "DE/ML projects gateway"),
+    ("etlprojects", "DE/ML projects gateway (Gen2: projects)"),
     ("datasets", "Designer datasets gateway"),
     ("dashboards", "Designer dashboards gateway"),
     ("visualizations", "Designer visualizations gateway"),
@@ -25,12 +30,15 @@ pub(crate) const SERVICES: &[(&str, &str)] = &[
     ("workspaces", "Workspaces gateway"),
     ("schedules", "Schedules gateway"),
     ("rtes", "Runtimes gateway"),
-    ("permissions", "Permissions gateway"),
-    ("admin", "Admin gateway"),
+    ("permissions", "Permissions gateway (Gen2: access)"),
+    ("admin", "Admin gateway: sites, settings, billing"),
     ("logexports", "Log exports gateway"),
-    ("adminqueries", "User and group admin gateway"),
-    ("notifications", "Email notification gateway"),
+    ("adminqueries", "Users and groups gateway (Gen2: Identity)"),
+    ("notifications", "Sender email gateway"),
     ("connections", "Connections gateway"),
+    ("git", "Git connections gateway"),
+    ("maps", "Maps gateway"),
+    ("regions", "Map regions gateway"),
 ];
 
 /// A cheap path to probe: a health route where the service has one, else
@@ -426,7 +434,6 @@ fn sign_out(profile: &mut config::Profile) -> bool {
     profile.token = None;
     profile.expires_at = None;
     profile.refresh_token = None;
-    profile.access_token = None;
     profile.username = None;
     profile.cognito_pool_id = None;
     profile.cognito_client_id = None;
@@ -438,7 +445,7 @@ fn sign_out(profile: &mut config::Profile) -> bool {
 fn shown_profile(profile: &config::Profile) -> Result<Value> {
     let mut value = serde_json::to_value(profile)?;
     if let Some(fields) = value.as_object_mut() {
-        for key in ["token", "refresh_token", "access_token"] {
+        for key in ["token", "refresh_token"] {
             if let Some(Value::String(token)) = fields.get(key) {
                 let shown = redact_token(token);
                 fields.insert(key.to_string(), Value::String(shown));
@@ -512,13 +519,18 @@ pub async fn profile(action: &ProfileAction, rt: &Runtime) -> Result<()> {
     }
 }
 
-pub async fn raw_request(rt: &Runtime, args: &RequestArgs) -> Result<()> {
-    if !SERVICES.iter().any(|(name, _)| *name == args.service) {
-        anyhow::bail!(
-            "unknown service '{}' (see `gz doctor` for the list)",
-            args.service
-        );
+/// The gz key for a service name typed for `gz request`: a gz key or the
+/// web app's name for it (Gen1 or Gen2), in any letter case.
+fn request_service(name: &str) -> Result<String> {
+    let key = webapp::service_key(name);
+    if !SERVICES.iter().any(|(known, _)| *known == key) {
+        anyhow::bail!("unknown service '{name}' (see `gz doctor` for the list)");
     }
+    Ok(key)
+}
+
+pub async fn raw_request(rt: &Runtime, args: &RequestArgs) -> Result<()> {
+    let service = request_service(&args.service)?;
     let method = parse_method(&args.method)?;
     let payload = merge_body(args.body.data.as_deref(), None)?;
     let query = parse_query(&args.body.query)?;
@@ -530,7 +542,7 @@ pub async fn raw_request(rt: &Runtime, args: &RequestArgs) -> Result<()> {
     }
     let value = rt
         .http
-        .request_json(&args.service, method, &args.path, &query, payload)
+        .request_json(&service, method, &args.path, &query, payload)
         .await?;
     rt.show(value).await
 }
@@ -658,6 +670,24 @@ async fn compute(rt: &Runtime, action: Option<&ComputeAction>) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn request_takes_gen2_gateway_names_and_git() {
+        for (typed, key) in [
+            ("projects", "etlprojects"),
+            ("access", "permissions"),
+            ("Identity", "adminqueries"),
+            ("identity", "adminqueries"),
+            ("dataSource", "data"),
+            ("git", "git"),
+            ("regions", "regions"),
+            ("lakehouse", "lakehouse"),
+        ] {
+            assert_eq!(request_service(typed).unwrap(), key, "{typed}");
+        }
+        let err = request_service("sockets").unwrap_err().to_string();
+        assert!(err.contains("unknown service 'sockets'"), "{err}");
+    }
 
     fn probe(source: &'static str, outcome: std::result::Result<(u16, u128), String>) -> Probe {
         Probe {

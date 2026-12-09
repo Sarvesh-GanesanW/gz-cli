@@ -16,16 +16,18 @@ pub struct WebConfig {
     pub gateways: HashMap<String, String>,
 }
 
-/// Web app API names that differ from gz's service keys. Gen2 renamed some
-/// Gen1 APIs (the web app's own alias table is `src/utils/amplifyRestApi.js`);
-/// both spellings map to the same key, so commands work on either kind of site.
-fn service_key(api_name: &str) -> String {
-    let key = match api_name {
-        "dataSource" => "data",
-        "etlProjects" | "projects" => "etlprojects",
+/// gz's service key for a web app API name, in any letter case. Gen2
+/// renamed some Gen1 APIs (the web app's own alias table is
+/// `src/utils/amplifyRestApi.js`); both spellings map to the same key, so
+/// commands, and names typed for `gz request`, work on either kind of site.
+pub(crate) fn service_key(api_name: &str) -> String {
+    let lowered = api_name.to_ascii_lowercase();
+    let key = match lowered.as_str() {
+        "datasource" => "data",
+        "etlprojects" | "projects" => "etlprojects",
         "permissions" | "access" => "permissions",
-        "AdminQueries" | "Identity" => "adminqueries",
-        other => return other.to_ascii_lowercase(),
+        "adminqueries" | "identity" => "adminqueries",
+        _ => return lowered,
     };
     key.to_string()
 }
