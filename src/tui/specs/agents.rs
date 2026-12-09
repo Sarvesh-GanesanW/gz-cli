@@ -23,8 +23,10 @@
 //!   {evaluators:["quality-suite"]}` (runs an LLM judge, which costs money)
 //!
 //! - answering paused tool calls `POST …/runs/{id}/resume
-//!   {interruptResponses:[{interruptId, decision}]}`, every pending interrupt
-//!   exactly once (schemas.py `InterventionResume`, services/invocations.py)
+//!   {interruptResponses:[{interruptId, decision, remember?}], stream:false}`,
+//!   every pending interrupt exactly once, `remember: "session"` only where a
+//!   call is `sessionGrantable`; a sub-agent's calls carry its `alias`
+//!   (schemas.py `InterventionResume`; see `cmd::agent_inbox`)
 //!
 //! A missing permission answers 401 `AccessDenied`; `errors.rs` words that
 //! as "You don't have access", not as an expired sign-in.
@@ -34,7 +36,8 @@ use std::time::Duration;
 use reqwest::Method;
 use serde_json::{json, Value};
 
-use crate::cmd::seg;
+use crate::cli::ToolDecision;
+use crate::cmd::{agent_inbox, seg};
 use crate::http::ApiClient;
 use crate::tui::app::Tone;
 use crate::tui::format::{text_of, Format, StatusMap, TimeUnit};
@@ -535,12 +538,21 @@ static ANSWER_FORM: FormSpec = FormSpec {
         "decision",
         "Decision (every paused tool call in this run)",
         FieldKind::Select(Choices::Static(&[
-            ("approved", "Approve"),
-            ("denied", "Deny"),
+            (ANSWER_APPROVE, "Approve"),
+            (
+                ANSWER_APPROVE_FOR_SESSION,
+                "Approve for this session (where allowed)",
+            ),
+            (ANSWER_DENY, "Deny"),
         ])),
     )
     .required()],
 };
+
+/// The form's choices, as the web names them (interventionModel.js).
+const ANSWER_APPROVE: &str = "approved";
+const ANSWER_APPROVE_FOR_SESSION: &str = "approvedForSession";
+const ANSWER_DENY: &str = "denied";
 
 const ANSWER_RUN: ActionSpec = ActionSpec::new(
     'p',
@@ -550,8 +562,11 @@ const ANSWER_RUN: ActionSpec = ActionSpec::new(
 .when(PAUSED);
 
 fn answer_paused_run(row: &Value, values: &Value, ctx: &mut Ctx) {
-    let decision = values["decision"].as_str().unwrap_or("denied");
-    let responses = interrupt_responses(row, decision);
+    let decision = values["decision"].as_str().unwrap_or(ANSWER_DENY);
+    let responses = match interrupt_responses(row, decision) {
+        Ok(responses) => responses,
+        Err(why) => return ctx.toast(Tone::Error, &why),
+    };
     if responses.is_empty() {
         return ctx.toast(Tone::Error, "This run has no pending tool calls to answer");
     }
@@ -563,7 +578,7 @@ fn answer_paused_run(row: &Value, values: &Value, ctx: &mut Ctx) {
     ctx.run_task("answer the paused tool calls", move |client: ApiClient| {
         let (path, responses) = (path.clone(), responses.clone());
         async move {
-            let body = json!({"interruptResponses": responses});
+            let body = json!({"interruptResponses": responses, "stream": false});
             client
                 .request_json(AGENTS, Method::POST, &path, &[], Some(body))
                 .await
@@ -573,14 +588,18 @@ fn answer_paused_run(row: &Value, values: &Value, ctx: &mut Ctx) {
     });
 }
 
-/// One response per pending interrupt, as the resume endpoint requires.
-fn interrupt_responses(row: &Value, decision: &str) -> Vec<Value> {
-    row["interrupts"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter(|interrupt| interrupt["id"].as_str().is_some_and(|id| !id.is_empty()))
-        .map(|interrupt| json!({"interruptId": interrupt["id"], "decision": decision}))
+/// One response per pending interrupt, as the resume endpoint requires, or
+/// why the decision can't apply to one of them (a session approval the
+/// server does not allow there).
+fn interrupt_responses(row: &Value, decision: &str) -> Result<Vec<Value>, String> {
+    let choice = match decision {
+        ANSWER_APPROVE => ToolDecision::Approve,
+        ANSWER_APPROVE_FOR_SESSION => ToolDecision::ApproveSession,
+        _ => ToolDecision::Deny,
+    };
+    agent_inbox::pending_calls(&row["interrupts"])
+        .iter()
+        .map(|call| agent_inbox::interrupt_response(call, choice))
         .collect()
 }
 
@@ -629,6 +648,9 @@ pub static RUN_SCREEN: ScreenSpec = ScreenSpec {
                     DetailField::new("Session", &["sessionId"], Format::Text).optional(),
                     DetailField::new("Started by run", &["parentRunId"], Format::Text).optional(),
                     DetailField::new("Waiting on", &["interrupts"], Format::NamesOf("toolName"))
+                        .optional(),
+                    // Calls a sub-agent or team member asked for carry its alias.
+                    DetailField::new("Asked by", &["interrupts"], Format::NamesOf("alias"))
                         .optional(),
                     DetailField::new("Run id", ID, Format::Text),
                 ]),

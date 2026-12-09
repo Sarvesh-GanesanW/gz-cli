@@ -654,6 +654,56 @@ impl ApiClient {
         Ok(bytes.len() as u64)
     }
 
+    /// PUTs `bytes` as the raw request body (not multipart, not JSON) and
+    /// reads a JSON answer: the agent builder's document upload takes the
+    /// file this way (`PUT /v1/agents/{id}/documents?fileName=`).
+    pub async fn put_raw(
+        &self,
+        service: &str,
+        path: &str,
+        query: &[(String, String)],
+        content_type: &str,
+        bytes: Vec<u8>,
+    ) -> Result<Value> {
+        let url = self.url_for(service, path)?;
+        let method = Method::PUT;
+        let _spinner = self.spinner(&format!("{method} {url}"));
+        let request = self
+            .authed(service, &method, path, &url, self.client.put(&url))
+            .await?
+            .query(query)
+            .header("Content-Type", content_type)
+            .body(bytes);
+        let response = self.send(request, &method, &url, false).await?;
+        let status = response.status().as_u16();
+        let headers = response.headers().clone();
+        let text = response.text().await.unwrap_or_default();
+        json_reply(&text, status, &headers, &method, &url)
+    }
+
+    /// GETs `path` and returns the body as bytes with the response headers,
+    /// for attachments (`Content-Disposition`) that must reach a file
+    /// unchanged.
+    pub async fn get_bytes(
+        &self,
+        service: &str,
+        path: &str,
+    ) -> Result<(Vec<u8>, reqwest::header::HeaderMap)> {
+        let url = self.url_for(service, path)?;
+        let method = Method::GET;
+        let _spinner = self.spinner(&format!("{method} {url}"));
+        let request = self
+            .authed(service, &method, path, &url, self.client.get(&url))
+            .await?;
+        let response = self.send(request, &method, &url, false).await?;
+        let headers = response.headers().clone();
+        let bytes = response
+            .bytes()
+            .await
+            .with_context(|| format!("cannot read the download from {url}"))?;
+        Ok((bytes.to_vec(), headers))
+    }
+
     /// Multipart upload. With `meta_field`, `meta` goes in as one JSON text
     /// part; otherwise each top-level key becomes its own form field.
     pub async fn upload_file(

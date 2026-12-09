@@ -108,7 +108,7 @@ fn shows_every_section() {
         "rlo-pair-judge v3",
         "gz agents decide 271 --data '{\"decision\":\"approved\"}'",
         "invoice-bot",
-        "approve: gz agents resume a-1 r9",
+        "approve: gz agents answer r9 approve",
         "chat waiting to delete_dataset · gz chat approve run-7 --interrupt int-3",
         "only your 5 newest are checked",
         "SQL session s1",

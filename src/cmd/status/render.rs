@@ -8,7 +8,7 @@ use super::{
     execution_id, ChatApprovals, FailedRuns, PausedRuns, Reason, Report, Section, Since,
     CHATS_CHECKED,
 };
-use crate::cmd::agents::paused_message;
+use crate::cmd::agent_inbox::{paused_message, waiting_on};
 use crate::cmd::update;
 use crate::cmd::usage::budget_rows;
 use crate::cmd::window::span;
@@ -249,7 +249,7 @@ fn paused_rows(paused: &PausedRuns, now_ms: i64) -> Vec<Row> {
     let mut rows = Vec::new();
     for item in paused.items.iter().take(SHOWN) {
         let agent = item["agentName"].as_str().unwrap_or("An agent");
-        let mut detail = "agent run paused for your approval".to_string();
+        let mut detail = format!("agent run waiting on {}", waiting_on(item));
         if let Some(by) = item["startedBy"].as_str() {
             detail.push_str(&format!(" · started by {by}"));
         }
@@ -260,16 +260,15 @@ fn paused_rows(paused: &PausedRuns, now_ms: i64) -> Vec<Row> {
             detail.push_str(&format!(" · {}", relative_time(at, now_ms)));
         }
         rows.push(Row::entry(agent, detail));
-        let agent_id = item["agentId"].as_str().unwrap_or_default();
         let run_id = text_of(&item["runId"]);
-        let message = paused_message(agent_id, &run_id, item);
+        let message = paused_message(&run_id, item);
         if let Some(command) = message.lines().find(|l| l.starts_with("approve:")) {
             rows.push(Row::note(format!("  {command}")));
         }
     }
     if paused.total as usize > paused.items.len().min(SHOWN) {
         rows.push(Row::note(format!(
-            "{} paused agent runs in all; see them in the web app's agent approvals",
+            "{} paused agent runs in all; list them: gz agents inbox",
             paused.total
         )));
     }

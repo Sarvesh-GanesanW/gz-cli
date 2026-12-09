@@ -1106,10 +1106,10 @@ fn a_paused_agent_run_exits_non_zero_and_says_how_to_answer() {
     );
     assert!(stderr.contains("delete_dataset"), "{stderr}");
     assert!(
-        stderr.contains("gz agents resume 0a5e1c2d-0000-4000-8000-00000000a001 run-1"),
+        stderr.contains("gz agents answer run-1 approve"),
         "{stderr}"
     );
-    assert!(stderr.contains("i-1"), "{stderr}");
+    assert!(stderr.contains("run run-1 is paused"), "{stderr}");
     let heads = server.join().unwrap();
     assert!(
         heads[2].starts_with("GET /v1/agents/0a5e1c2d-0000-4000-8000-00000000a001/runs/run-1 "),

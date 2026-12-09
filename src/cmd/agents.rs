@@ -8,6 +8,7 @@ use crate::cmd::chat_continue;
 use crate::cmd::stream::{self, Outcome};
 use crate::cmd::sub_agents;
 use crate::cmd::{agent_access, agent_alerts, agent_versions};
+use crate::cmd::{agent_documents, agent_inbox, agent_publications, agent_team};
 use crate::cmd::{new_uuid, read_text_arg, seg, Runtime};
 use crate::output::{self, OutputFormat};
 
@@ -64,7 +65,11 @@ pub async fn agents(rt: &Runtime, action: &AgentsAction) -> Result<()> {
             message,
             draft,
             session,
-        } => invoke(rt, id, &read_text_arg(message)?, *draft, session.as_deref()).await,
+            files,
+        } => {
+            let message = read_text_arg(message)?;
+            invoke(rt, id, &message, *draft, session.as_deref(), files).await
+        }
         AgentsAction::Runs { id, body } => {
             rt.call(AGENTS, Method::GET, &agent(id, "/runs"), body, None)
                 .await
@@ -104,6 +109,7 @@ pub async fn agents(rt: &Runtime, action: &AgentsAction) -> Result<()> {
             })
             .await
         }
+        AgentsAction::Team(team) => agent_team::run(rt, &team.action).await,
         AgentsAction::Events { id, run } => {
             let outcome = stream::follow(
                 rt,
@@ -135,6 +141,23 @@ pub async fn agents(rt: &Runtime, action: &AgentsAction) -> Result<()> {
             rt.get(AGENTS, &path, &[]).await
         }
         AgentsAction::Approvals { id } => rt.get(AGENTS, &agent(id, "/approvals"), &[]).await,
+        AgentsAction::Inbox => agent_inbox::inbox(rt).await,
+        AgentsAction::Answer {
+            run,
+            decision,
+            approve,
+            approve_session,
+            deny,
+        } => {
+            let request = agent_inbox::AnswerRequest {
+                run,
+                decision: *decision,
+                approve,
+                approve_session,
+                deny,
+            };
+            agent_inbox::answer(rt, &request).await
+        }
         AgentsAction::Publish { id } => {
             rt.send_empty(AGENTS, Method::POST, &agent(id, "/publish"))
                 .await
@@ -242,6 +265,14 @@ pub async fn agents(rt: &Runtime, action: &AgentsAction) -> Result<()> {
             };
             import_publication(rt, &request).await
         }
+        AgentsAction::WithdrawPublication { publication, yes } => {
+            agent_publications::withdraw(rt, publication, *yes).await
+        }
+        AgentsAction::DownloadPublication {
+            publication,
+            out,
+            force,
+        } => agent_publications::download(rt, publication, out, *force).await,
         AgentsAction::RunGovernance { id, run } => {
             rt.get(
                 AGENTS,
@@ -451,6 +482,7 @@ async fn edit_sub_agents(
         .http
         .request_json(AGENTS, Method::GET, &path, &[], None)
         .await?;
+    agent_team::refuse_sub_agents_on_team(id, &parent)?;
     let current = parent["subAgents"].as_array().cloned().unwrap_or_default();
     let next = change(&current)?;
     let count = next.len();
@@ -515,11 +547,15 @@ async fn invoke(
     message: &str,
     draft: bool,
     session: Option<&str>,
+    files: &[std::path::PathBuf],
 ) -> Result<()> {
     let mode = if draft { "preview" } else { "invoke" };
     let mut body = json!({"message": message, "background": true});
     if let Some(session) = session {
         body["sessionId"] = json!(session);
+    }
+    if !files.is_empty() {
+        body["documents"] = json!(agent_documents::attach(rt, id, files).await?);
     }
     let path = format!("/v1/agents/{}/{mode}", seg(id));
     let run = rt
@@ -553,34 +589,7 @@ async fn report_agent_run(
         .http
         .request_json(AGENTS, Method::GET, &path, &[], None)
         .await?;
-    anyhow::bail!("{}", paused_message(id, run_id, &run))
-}
-
-/// Why a paused run stopped and the command that answers it.
-pub(crate) fn paused_message(id: &str, run_id: &str, run: &Value) -> String {
-    let interrupts = run["interrupts"]
-        .as_array()
-        .or(run["result"]["interrupts"].as_array())
-        .map(Vec::as_slice)
-        .unwrap_or_default();
-    let tools: Vec<&str> = interrupts
-        .iter()
-        .filter_map(|i| i["toolName"].as_str().or(i["name"].as_str()))
-        .collect();
-    let answers: Vec<Value> = interrupts
-        .iter()
-        .map(|i| json!({"interruptId": i["id"], "decision": "approved"}))
-        .collect();
-    let what = if tools.is_empty() {
-        "a tool call".to_string()
-    } else {
-        tools.join(", ")
-    };
-    format!(
-        "run {run_id} is paused waiting for approval of {what}\n\
-         approve: gz agents resume {id} {run_id} --data '{}'   (use \"denied\" to refuse)",
-        json!({"interruptResponses": answers})
-    )
+    anyhow::bail!("{}", agent_inbox::paused_message(run_id, &run))
 }
 
 pub async fn chat(rt: &Runtime, action: &ChatAction) -> Result<()> {
@@ -1086,25 +1095,6 @@ mod tests {
             fork_body(Some("2026-11-07T06:58:01Z"), true, Some("copy")),
             json!({"throughTimestamp": "2026-11-07T06:58:01Z", "excludeSelected": true, "conversationName": "copy"})
         );
-    }
-
-    #[test]
-    fn paused_message_names_tools_and_answers_every_interrupt() {
-        let run = json!({"result": {"interrupts": [
-            {"id": "i1", "toolName": "delete_dataset"},
-            {"id": "i2", "name": "publish"},
-        ]}});
-        let message = paused_message("agent-1", "run-1", &run);
-        assert!(
-            message.contains("approval of delete_dataset, publish"),
-            "{message}"
-        );
-        assert!(
-            message.contains("gz agents resume agent-1 run-1"),
-            "{message}"
-        );
-        assert!(message.contains(r#""interruptId":"i1""#), "{message}");
-        assert!(message.contains("\"i2\""), "{message}");
     }
 
     #[test]

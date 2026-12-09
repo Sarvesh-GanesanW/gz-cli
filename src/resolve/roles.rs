@@ -150,6 +150,8 @@ const ROLES: &[(&str, &str, Role)] = &[
     ("agents versions *", "id", Role::Id(Agent)),
     ("agents external-access *", "id", Role::Id(Agent)),
     ("agents client-tokens *", "id", Role::Id(Agent)),
+    ("agents team create", "project", Role::Id(Project)),
+    ("agents team add-member", "agent", Role::Id(Agent)),
     // connections
     ("connections get", "id", Role::Id(Connection)),
     ("connections update", "id", Role::Id(Connection)),

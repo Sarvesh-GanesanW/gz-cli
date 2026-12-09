@@ -2784,6 +2784,171 @@ pub struct AgentsArgs {
     pub action: AgentsAction,
 }
 
+/// A reviewer's answer to a paused tool call (agent builder
+/// `InterventionResponse`: `approved` or `denied`, `remember: session`).
+#[derive(clap::ValueEnum, Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ToolDecision {
+    /// Approve the call once.
+    Approve,
+    /// Approve the call, and the tool for the rest of the session.
+    ApproveSession,
+    /// Deny the call.
+    Deny,
+}
+
+/// How a team's members work together (agent builder `AgentTeamSpec.mode`).
+#[derive(clap::ValueEnum, Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TeamMode {
+    /// A coordinator delegates parts of the request to members and combines their answers.
+    Orchestrator,
+    /// Members hand the conversation to each other, starting with the entry member.
+    Swarm,
+}
+
+impl TeamMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            TeamMode::Orchestrator => "orchestrator",
+            TeamMode::Swarm => "swarm",
+        }
+    }
+}
+
+/// Team run limits (agent builder `TeamLimitsSpec`): at most 300 handoffs
+/// and member runs, and a timeout from 30 seconds to 7 days.
+#[derive(Args, Debug, Clone, Default)]
+pub struct TeamLimitArgs {
+    #[arg(
+        long,
+        value_name = "N",
+        value_parser = clap::value_parser!(u32).range(1..=300),
+        help = "Swarm only: how many times members may hand off in one run (1-300; default 300)"
+    )]
+    pub max_handoffs: Option<u32>,
+    #[arg(
+        long,
+        value_name = "N",
+        value_parser = clap::value_parser!(u32).range(1..=300),
+        help = "How many member runs one team run may start (1-300; default 300)"
+    )]
+    pub max_steps: Option<u32>,
+    #[arg(
+        long,
+        value_name = "SECONDS",
+        value_parser = clap::value_parser!(u32).range(30..=604_800),
+        conflicts_with = "no_timeout",
+        help = "Stop a team run after this long (30-604800 seconds); default: no limit of its own"
+    )]
+    pub timeout_seconds: Option<u32>,
+    #[arg(long, help = "Remove the team's own time limit")]
+    pub no_timeout: bool,
+}
+
+#[derive(Args, Debug)]
+pub struct AgentTeamArgs {
+    #[command(subcommand)]
+    pub action: AgentTeamAction,
+}
+
+#[derive(Subcommand, Debug)]
+pub enum AgentTeamAction {
+    #[command(
+        about = "Create a team agent in a project",
+        long_about = "Create a team agent in a project as a draft. Each --member is \
+                      AGENT:ALIAS[:DESCRIPTION]: the agent (id or name), the short name the team \
+                      calls it by (lowercase letters, digits and _, starting with a letter, up to \
+                      40), and when the team should use it.\n\n\
+                      Example:\n  \
+                      gz agents team create --project Sales --name invoice_team --mode orchestrator \\\n    \
+                      --model <MODEL_ID> --instructions @brief.md \\\n    \
+                      --member invoice_reader:reader:'Reads invoice PDFs' --member ledger:ledger"
+    )]
+    Create {
+        #[arg(long, help = "Project id or name")]
+        project: u64,
+        #[arg(
+            long,
+            help = "Team name: a letter, then letters, digits, _ or - (up to 100)"
+        )]
+        name: String,
+        #[arg(long, value_enum)]
+        mode: TeamMode,
+        #[arg(
+            long = "member",
+            value_name = "AGENT:ALIAS[:DESCRIPTION]",
+            required = true,
+            help = "A member agent; repeatable"
+        )]
+        members: Vec<String>,
+        #[arg(
+            long,
+            value_name = "TEXT|@FILE",
+            help = "What the team does and how it should use its members (or @file)"
+        )]
+        instructions: String,
+        #[arg(long, help = "When people should use this team (up to 500 characters)")]
+        description: Option<String>,
+        #[arg(
+            long,
+            help = "Model of the orchestrator (required for an orchestrator; a swarm's members use their own). List: gz agents models"
+        )]
+        model: Option<String>,
+        #[arg(
+            long,
+            value_name = "ALIAS",
+            help = "Swarm only: the member that starts (default: the first member)"
+        )]
+        entry: Option<String>,
+        #[command(flatten)]
+        limits: TeamLimitArgs,
+    },
+    #[command(about = "Show a team's mode, entry member, limits and members")]
+    Show { id: String },
+    #[command(about = "Add a member to a team")]
+    AddMember {
+        id: String,
+        #[arg(help = "The agent to add (id or name)")]
+        agent: String,
+        #[arg(
+            long,
+            help = "Short name the team calls it by; lowercase, digits and _"
+        )]
+        alias: String,
+        #[arg(long, help = "When the team should use it (up to 500 characters)")]
+        description: Option<String>,
+    },
+    #[command(about = "Remove a member from a team")]
+    RemoveMember {
+        id: String,
+        #[arg(help = "Alias or agent id of the member")]
+        member: String,
+    },
+    #[command(about = "Switch a team between orchestrator and swarm")]
+    SetMode {
+        id: String,
+        #[arg(value_enum)]
+        mode: TeamMode,
+        #[arg(
+            long,
+            value_name = "ALIAS",
+            help = "Swarm only: the member that starts (default: the current entry, else the first member)"
+        )]
+        entry: Option<String>,
+    },
+    #[command(about = "Choose which member starts a swarm")]
+    SetEntry {
+        id: String,
+        #[arg(help = "Alias of the member")]
+        alias: String,
+    },
+    #[command(about = "Set a team's run limits; limits not given keep their value")]
+    SetLimits {
+        id: String,
+        #[command(flatten)]
+        limits: TeamLimitArgs,
+    },
+}
+
 #[derive(Subcommand, Debug)]
 pub enum AgentsAction {
     #[command(about = "List agents")]
@@ -2837,6 +3002,14 @@ pub enum AgentsAction {
         #[arg(help = "Alias or agent id of the sub-agent")]
         alias: String,
     },
+    #[command(
+        about = "Team agents: an orchestrator over members, or a swarm of members",
+        long_about = "Team agents are agents made of other agents. An orchestrator reads the \
+                      request, delegates parts to members and combines their answers; in a swarm \
+                      the members hand the conversation to each other, starting with the entry \
+                      member. A team is tested, published and invoked like any agent."
+    )]
+    Team(AgentTeamArgs),
     #[command(about = "Stream a run's events until it finishes")]
     Events { id: String, run: String },
     #[command(about = "Cancel a run")]
@@ -2855,6 +3028,14 @@ pub enum AgentsAction {
         draft: bool,
         #[arg(long, help = "Continue an existing session")]
         session: Option<String>,
+        #[arg(
+            long = "file",
+            value_name = "PATH",
+            help = "Attach a file for the run to read (repeatable, up to 10): PDF, PNG, JPEG, GIF \
+                    or WebP up to 20 MiB, ETL XML (.xml, .item, .dtsx) up to 32 MiB. The agent \
+                    needs a document connection, and you need Modify on it"
+        )]
+        files: Vec<std::path::PathBuf>,
     },
     #[command(about = "Resume a run")]
     Resume {
@@ -2869,6 +3050,53 @@ pub enum AgentsAction {
     Messages { id: String, session: String },
     #[command(about = "Approval history of an agent")]
     Approvals { id: String },
+    #[command(
+        about = "Tool calls waiting for your decision, across every agent",
+        long_about = "Tool calls waiting for your decision, across every agent you may answer for: \
+                      your own runs, and runs of agents you hold Approve on. Calls a sub-agent or \
+                      team member asked for are listed under the run that started it, with the \
+                      member's alias in the askedBy column.\n\n\
+                      Answer one with `gz agents answer <RUN> approve|approve-session|deny`."
+    )]
+    Inbox,
+    #[command(
+        about = "Approve or deny a run's paused tool calls, then let it continue",
+        long_about = "Approve or deny the tool calls a paused run waits on (see `gz agents inbox`), \
+                      then let the run continue and print its answer.\n\n\
+                      Every paused call of the run is answered in one go. DECISION applies to each \
+                      call not named by --approve, --approve-session or --deny; those take an \
+                      interrupt id or a tool name (or alias/tool for a member's call) from the inbox.\n\n\
+                      approve-session also lets later calls of that tool in the same session run \
+                      without asking. The server allows it only on API runs of a published agent, \
+                      and never for destructive tools; the inbox's session column says where.\n\n\
+                      Examples:\n  \
+                      gz agents answer 6f1c… approve\n  \
+                      gz agents answer 6f1c… deny --approve read_dataset\n  \
+                      gz agents answer 6f1c… --approve-session billing/run_query --deny delete_dataset"
+    )]
+    Answer {
+        #[arg(help = "Run id, as `gz agents inbox` shows it")]
+        run: String,
+        #[arg(
+            value_enum,
+            help = "Answer for every paused call not named by a flag below"
+        )]
+        decision: Option<ToolDecision>,
+        #[arg(
+            long,
+            value_name = "CALL",
+            help = "Approve this call once (interrupt id, tool, or alias/tool); repeatable"
+        )]
+        approve: Vec<String>,
+        #[arg(
+            long,
+            value_name = "CALL",
+            help = "Approve this call and the tool for the rest of the session; repeatable"
+        )]
+        approve_session: Vec<String>,
+        #[arg(long, value_name = "CALL", help = "Deny this call; repeatable")]
+        deny: Vec<String>,
+    },
     #[command(about = "Publish an approved agent")]
     Publish { id: String },
     #[command(about = "All approval requests")]
@@ -2945,6 +3173,38 @@ pub enum AgentsAction {
             help = "Install an agent whose sub-agents or team members live on its source site without them"
         )]
         accept_delegation_removal: bool,
+    },
+    #[command(
+        about = "Withdraw an agent from the company catalog",
+        long_about = "Withdraw an agent from the company catalog so no site can install it again. \
+                      Agents already installed from it keep working, and its stored artifact is \
+                      kept. Needs catalog administrator access."
+    )]
+    WithdrawPublication {
+        #[arg(help = "Catalog publication id (a UUID, from `gz agents catalog`)")]
+        publication: String,
+        #[arg(long, help = "Do not ask for confirmation")]
+        yes: bool,
+    },
+    #[command(
+        about = "Download a published agent's portable artifact to a file",
+        long_about = "Download a published agent's portable artifact (JSON) to a file and check \
+                      it against the server's SHA-256 checksum.\n\n\
+                      A number is a publication of this site (the id `gz agents publications` \
+                      lists); a UUID is a company catalog entry (`gz agents catalog`, needs \
+                      catalog administrator access)."
+    )]
+    DownloadPublication {
+        #[arg(help = "Site publication id (number) or catalog publication id (UUID)")]
+        publication: String,
+        #[arg(
+            long,
+            value_name = "PATH",
+            help = "File to write, or a folder to save it in under the server's file name"
+        )]
+        out: std::path::PathBuf,
+        #[arg(long, help = "Replace the file if it already exists")]
+        force: bool,
     },
     #[command(about = "Governance checks of a run")]
     RunGovernance { id: String, run: String },

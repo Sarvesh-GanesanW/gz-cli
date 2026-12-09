@@ -479,7 +479,7 @@ fn blocks_the_agent_builder_denies_with_401_are_hidden_not_sign_in_errors() {
 fn answers_every_pending_interrupt_once_with_the_decision() {
     let row = json!({"interrupts": [{"id": "i1"}, {"id": ""}, {"id": "i2"}, {}]});
     assert_eq!(
-        interrupt_responses(&row, "denied"),
+        interrupt_responses(&row, "denied").unwrap(),
         vec![
             json!({"interruptId": "i1", "decision": "denied"}),
             json!({"interruptId": "i2", "decision": "denied"}),
@@ -489,5 +489,30 @@ fn answers_every_pending_interrupt_once_with_the_decision() {
 
 #[test]
 fn no_interrupts_means_nothing_to_answer() {
-    assert!(interrupt_responses(&json!({}), "approved").is_empty());
+    assert!(interrupt_responses(&json!({}), "approved")
+        .unwrap()
+        .is_empty());
+}
+
+#[test]
+fn approving_for_the_session_remembers_where_the_server_allows_it() {
+    let grantable = json!({"interrupts": [
+        {"id": "i1", "toolName": "read_dataset", "sessionGrantable": true},
+        {"id": "i2", "toolName": "run_query", "alias": "billing", "sessionGrantable": true},
+    ]});
+    assert_eq!(
+        interrupt_responses(&grantable, "approvedForSession").unwrap(),
+        vec![
+            json!({"interruptId": "i1", "decision": "approved", "remember": "session"}),
+            json!({"interruptId": "i2", "decision": "approved", "remember": "session"}),
+        ]
+    );
+    let destructive = json!({"interrupts": [
+        {"id": "i1", "toolName": "delete_dataset", "sessionGrantable": false},
+    ]});
+    let refusal = interrupt_responses(&destructive, "approvedForSession").unwrap_err();
+    assert!(
+        refusal.contains("delete_dataset can't be approved for the session"),
+        "{refusal}"
+    );
 }
