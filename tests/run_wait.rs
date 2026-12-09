@@ -304,3 +304,49 @@ fn spec_only_cannot_wait() {
     assert_eq!(out.status.code(), Some(2), "clap usage error");
     assert!(plain(&out.stderr).contains("cannot be used with"));
 }
+
+#[test]
+fn max_workers_is_sent_as_maximum_workers_and_checked_like_the_provider() {
+    let (base, platform) = stub(vec!["Success"]);
+    let out = run_job(
+        "max-workers",
+        &base,
+        &["--workers", "2", "--max-workers", "8"],
+    );
+    assert!(out.status.success(), "{}", plain(&out.stderr));
+    let submit = platform
+        .lock()
+        .unwrap()
+        .requests
+        .iter()
+        .find(|r| r.target == "/etl/job")
+        .map(|r| r.body.clone())
+        .expect("the run was submitted");
+    assert_eq!(submit["minimumWorkers"], 2);
+    assert_eq!(submit["maximumWorkers"], 8);
+
+    let (base, platform) = stub(vec!["Success"]);
+    let out = run_job("max-workers-saved", &base, &[]);
+    assert!(out.status.success(), "{}", plain(&out.stderr));
+    let requests = &platform.lock().unwrap().requests;
+    let submit = &requests
+        .iter()
+        .find(|r| r.target == "/etl/job")
+        .unwrap()
+        .body;
+    assert!(
+        submit.get("maximumWorkers").is_none(),
+        "left out, the provider uses the job's saved maximum: {submit}"
+    );
+
+    for refused in ["0", "1001"] {
+        let (base, _) = stub(vec!["Success"]);
+        let out = run_job("max-workers-range", &base, &["--max-workers", refused]);
+        assert_eq!(out.status.code(), Some(2), "clap usage error for {refused}");
+        assert!(
+            plain(&out.stderr).contains("1..=1000"),
+            "{}",
+            plain(&out.stderr)
+        );
+    }
+}

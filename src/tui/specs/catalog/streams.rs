@@ -4,8 +4,15 @@
 //! - `POST etl /etl/dataset-stream/list {}` → `{success, streams}`, one row per stream
 //!   **run**, keyed by `jobIdentifier` (fallback `sessionId`); read-only, and listing does
 //!   not keep streams alive (app.py:5021-5034, dataset_streams/listing.py:161-202)
-//! - `POST etl /etl/dataset-stream/stop {"datasetId"}` ends the run for every watcher
-//!   (app.py:5037-5060; web LiveStreams.js:140-184)
+//! - `POST etl /etl/dataset-stream/stop {"datasetId", "streamKey"}` ends that one stream
+//!   for every watcher; without `streamKey` it ends every stream of the dataset, and an
+//!   always-on stream is only detached (dataset_streams/stop.py:1-12; web
+//!   utils/datasetStreams.js:153-164, LiveStreams.js:249-256). Running rows always carry
+//!   `streamKey` (listing.py:152).
+//! - The Status cell shows a stream's `health` before its `status`, as the web does
+//!   (streamRowModel.js:16-41; health.py:15-17); an always-on stream whose current run was
+//!   never recorded is listed with status `stopped` and its health (listing.py:87-90,
+//!   230-253).
 //! - `GET etl /etl/ontology/models?limit=100&offset=0` → `{items, capabilities}`
 //!   (app.py:2837-2898); detail `GET /etl/ontology/models/{id}` can be 100 KB+, so only its
 //!   summary is shown; releases `GET …/{id}/releases` (app.py:4058)
@@ -27,9 +34,15 @@ static STREAM_STATUS: StatusMap = StatusMap {
         ("stopped", "Stopped", BadgeTone::Muted),
         ("failed", "Failed", BadgeTone::Bad),
         ("ended", "Ended", BadgeTone::Muted),
+        ("lagging", "Lagging", BadgeTone::Warn),
+        ("restarting", "Restarting", BadgeTone::Warn),
+        ("needs_attention", "Needs attention", BadgeTone::Bad),
     ],
     fallback: BadgeTone::Info,
 };
+
+/// `health` when the provider gives one, else `status`.
+const STATUS_FIELDS: &[&str] = &["health", "status"];
 
 const RUNNING: Cond = Cond {
     field: &["status"],
@@ -40,7 +53,7 @@ pub static STREAMS: ScreenSpec = ScreenSpec {
     noun: "stream",
     columns: &[
         Column::new("Dataset", &["datasetName", "datasetId"], Format::Text),
-        Column::new("Status", &["status"], Format::Status(&STREAM_STATUS)).width(8),
+        Column::new("Status", STATUS_FIELDS, Format::Status(&STREAM_STATUS)).width(15),
         Column::new("Runtime", &["rteName"], Format::Text),
         Column::new("Started", &["startedAt"], Format::RelTime).width(10),
         Column::new("Records/s", &["stats.recordsPerSecond"], Format::Number).width(9),
@@ -51,7 +64,7 @@ pub static STREAMS: ScreenSpec = ScreenSpec {
         title: &["datasetName", "datasetId"],
     },
     detail: Some(DetailSpec {
-        badge: Some((&["status"], &STREAM_STATUS)),
+        badge: Some((STATUS_FIELDS, &STREAM_STATUS)),
         subtitle: &[(&["rteName"], Format::Text)],
         sections: &[
             Section {
@@ -63,6 +76,8 @@ pub static STREAMS: ScreenSpec = ScreenSpec {
                     DetailField::new("Ended", &["endedAt"], Format::DateTime).optional(),
                     DetailField::new("Stopped by", &["stoppedBy"], Format::Text).optional(),
                     DetailField::new("Watched", &["watched"], Format::Bool),
+                    DetailField::new("Always on", &["alwaysOn"], Format::Bool),
+                    DetailField::new("Owner", &["owner"], Format::Text).optional(),
                 ]),
             },
             Section {
@@ -79,13 +94,15 @@ pub static STREAMS: ScreenSpec = ScreenSpec {
             source: Source::post(
                 "etl",
                 "/etl/dataset-stream/stop",
-                r#"{"datasetId":{datasetId}}"#,
+                r#"{"datasetId":{datasetId},"streamKey":"{streamKey}"}"#,
             ),
             success: "Stream stopped",
             after: After::Refresh,
         }),
     )
-    .destructive("Stop streaming {datasetName}? It stops for everyone watching it.")
+    .destructive(
+        "Stop this stream of {datasetName}? It stops for everyone watching it; the dataset's other streams keep running. An always-on stream keeps running and is only detached.",
+    )
     .when(RUNNING)],
     links: &[LinkSpec {
         key: 'D',
@@ -197,3 +214,6 @@ pub const MODELS_RESOURCE: Resource = screen(
     Source::get("etl", "/etl/ontology/models?limit=100&offset=0"),
     &MODELS,
 );
+
+#[cfg(test)]
+mod tests;

@@ -477,6 +477,7 @@ impl TempJob {
             compute,
             rte: rte.to_string(),
             workers: None,
+            max_workers: None,
             gpu: None,
         };
         let spec = jobs::run_spec(

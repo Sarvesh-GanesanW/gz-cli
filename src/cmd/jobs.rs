@@ -282,6 +282,11 @@ pub fn run_spec(
         spec["modelName"] = Value::Array(models);
         spec["importModel"] = json!(true);
     }
+    // Left out unless asked for, as the web does: the provider then uses
+    // the job's saved maximum (run_settings.py `spark_workers`).
+    if let Some(maximum) = choice.max_workers {
+        spec["maximumWorkers"] = json!(maximum);
+    }
     spec
 }
 
@@ -494,6 +499,7 @@ mod tests {
             compute: 1003,
             rte: "gz-rte-spark-pytorch:1.0.0".into(),
             workers: None,
+            max_workers: None,
             gpu: None,
         }
     }

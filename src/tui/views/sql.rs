@@ -19,7 +19,7 @@ use serde_json::{json, Value};
 use super::{Ctx, Handled, RenderCtx, View};
 use crate::http::ApiClient;
 use crate::sql::results::{self, Page, Reply};
-use crate::sql::session::{pick_warehouse, Compute, Lakehouse, RunningQuery};
+use crate::sql::session::{self, pick_warehouse, Compute, Lakehouse, RunningQuery};
 use crate::tui::app::Tone;
 use crate::tui::help::HelpSection;
 use crate::tui::theme;
@@ -54,6 +54,9 @@ pub struct SqlView {
     compute: usize,
     warehouse_id: Option<i64>,
     session: Option<String>,
+    /// The reused session's driver is coming back by itself; a run waits
+    /// for it.
+    is_restarting: bool,
     output: Option<Output>,
     /// When the current step started (epoch ms), for the elapsed time.
     since_ms: i64,
@@ -78,6 +81,7 @@ impl SqlView {
             compute: 0,
             warehouse_id: None,
             session: None,
+            is_restarting: false,
             output: None,
             since_ms: 0,
             running: Arc::new(Mutex::new(None)),
@@ -135,7 +139,7 @@ impl SqlView {
             );
             async move {
                 let outcome = Lakehouse::new(client)
-                    .run(&session, &warehouse, &statement, &running)
+                    .run_through_restart(&session, &warehouse, &statement, &running)
                     .await
                     .map_err(failure)?;
                 Ok(outcome_json(&outcome.reply, outcome.elapsed.as_secs_f64()))
@@ -181,6 +185,7 @@ impl SqlView {
             })
             .collect();
         self.session = answer["session"].as_str().map(str::to_string);
+        self.is_restarting = answer["sessionStatus"].as_str() == Some(session::RESTARTING);
         self.step = if self.session.is_some() {
             Step::Ready
         } else {
@@ -207,6 +212,12 @@ impl SqlView {
                     "Spark pods usually take a minute or two. The session is kept for gz sql and later previews.",
                 ));
             }
+            Step::Running(_) if self.is_restarting => lines.push(Line::from(Span::styled(
+                format!(
+                    "{spinner} The session is restarting by itself; the query runs when it is back… {elapsed}s"
+                ),
+                theme::badge(theme::BadgeTone::Warn),
+            ))),
             Step::Running(_) => lines.push(Line::from(Span::styled(
                 format!("{spinner} Running… {elapsed}s · x to cancel"),
                 theme::badge(theme::BadgeTone::Info),
@@ -319,20 +330,25 @@ async fn prepare(client: ApiClient, warehouse: &str) -> anyhow::Result<Value> {
         anyhow::anyhow!("You can't see warehouse {warehouse} (or it was deleted).")
     })?;
     let remembered = crate::sql::remembered_session(&client.resolved().profile, &found.name);
-    let mut session = None;
+    let mut reusable = None;
+    let mut status = None;
     if let Some(id) = remembered {
-        if lake.session_state(&id).await.ok().as_deref() == Some("Running") {
-            session = Some(id);
+        if let Ok(state) = lake.session_state(&id).await {
+            if session::is_reusable(&state) {
+                reusable = Some(id);
+                status = Some(state);
+            }
         }
     }
-    let computes = if session.is_some() {
+    let computes = if reusable.is_some() {
         Vec::new()
     } else {
         lake.computes().await?
     };
     Ok(json!({
         "warehouseId": found.id,
-        "session": session,
+        "session": reusable,
+        "sessionStatus": status,
         "computes": computes
             .iter()
             .map(|c| json!({"id": c.id, "name": c.name, "description": c.description}))
@@ -476,6 +492,7 @@ impl View for SqlView {
             }
             Step::Running(_) => {
                 self.output = Some(output_of(&answer));
+                self.is_restarting = false;
                 self.step = Step::Ready;
             }
             _ => {}

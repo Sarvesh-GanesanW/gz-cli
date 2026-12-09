@@ -16,9 +16,10 @@ use crate::sql::describe::TableDescription;
 use crate::sql::history::History;
 use crate::sql::menu::Menu;
 use crate::sql::meta::{self, Meta};
+use crate::sql::recovery::{self, SessionQueries};
 use crate::sql::results::{Page, Reply};
 use crate::sql::save::{self, Destination, OutputTarget, Saved};
-use crate::sql::session::Outcome;
+use crate::sql::session::{self, Outcome};
 use crate::sql::statements;
 
 /// The server's own words: drops the `POST https://… → ` request prefix the
@@ -47,8 +48,10 @@ fn hint_for(message: &str) -> Option<&'static str> {
 /// How long a first Ctrl+C waits for the second one that exits.
 const EXIT_WINDOW: Duration = Duration::from_secs(2);
 
-/// Session states in which statements can run.
-const LIVE_STATES: &[&str] = &["Running", "Starting"];
+/// Session states in which statements can run, now or once the session is
+/// back (`Restarting`: its driver recovers by itself, iceberg
+/// session_state.py:121).
+const LIVE_STATES: &[&str] = &[session::RUNNING, "Starting", session::RESTARTING];
 
 /// What the provider answers once a session's pod is gone
 /// (groundzero-iceberg-provider-api `iceberg/lakehouse_query_client.py`).
@@ -100,6 +103,8 @@ pub enum Effect {
     LoadCatalog,
     /// Ask the server whether the session still runs.
     CheckSession,
+    /// Read what the session's restart put back and what it interrupted.
+    ReadRecovery,
     /// Start a new session in place of the stopped one.
     Restart,
     Cancel,
@@ -132,6 +137,15 @@ enum View {
 struct Queued {
     sql: String,
     view: View,
+}
+
+/// Where a session that restarts by itself stands.
+#[derive(Debug, Clone, Copy)]
+enum Recovering {
+    /// Restarting since then.
+    Restarting(Instant),
+    /// Back; its recovery report is being read.
+    Reading,
 }
 
 #[derive(Debug, Clone)]
@@ -179,6 +193,8 @@ pub struct ShellState {
     pub menu: Option<Menu>,
     /// Why the session stopped, while the restart offer is open.
     pub dropped: Option<String>,
+    /// The session's driver is coming back; queued statements wait.
+    recovery: Option<Recovering>,
     exit_armed: Option<Instant>,
     pub tick: u64,
 }
@@ -209,6 +225,7 @@ impl ShellState {
             refresh_asked: false,
             menu: None,
             dropped: None,
+            recovery: None,
             exit_armed: None,
             tick: 0,
         }
@@ -454,6 +471,10 @@ impl ShellState {
                 vec![Effect::LoadCatalog]
             }
             Meta::Restart if self.dropped.is_some() || !self.session_live() => self.restart(),
+            Meta::Restart if self.is_recovering() => {
+                self.notice("The session is restarting by itself; statements run when it is back");
+                Vec::new()
+            }
             Meta::Restart => {
                 self.notice("The session is running; nothing to restart");
                 Vec::new()
@@ -469,6 +490,11 @@ impl ShellState {
 
     fn session_live(&self) -> bool {
         LIVE_STATES.contains(&self.session_state.as_str())
+    }
+
+    /// Whether the session's driver is coming back, so statements wait.
+    pub fn is_recovering(&self) -> bool {
+        self.recovery.is_some()
     }
 
     /// `\d table`: a bare table name is qualified from the catalog when
@@ -620,14 +646,60 @@ impl ShellState {
         vec![Effect::Restart]
     }
 
-    /// The session's state from the server; one that is gone opens the
-    /// restart offer.
-    pub fn session_state_is(&mut self, state: String) {
+    /// The session's state from the server: a restarting one holds the
+    /// queue, one back from a restart has its report read, and one that is
+    /// gone opens the restart offer.
+    pub fn session_state_is(&mut self, state: String) -> Vec<Effect> {
         let was_live = self.session_live();
         self.session_state = state;
+        if self.session_state == session::RESTARTING {
+            self.restarting();
+            return Vec::new();
+        }
+        let came_back = matches!(self.recovery, Some(Recovering::Restarting(_)));
+        if came_back && self.session_state == session::RUNNING {
+            self.recovery = Some(Recovering::Reading);
+            return vec![Effect::ReadRecovery];
+        }
+        if !self.session_live() {
+            self.recovery = None;
+        }
         if was_live && !self.session_live() && self.dropped.is_none() {
             self.session_dropped(format!("the session is {}", self.session_state));
         }
+        Vec::new()
+    }
+
+    /// The session is restarting: say so once, keep the queue, and give up
+    /// on it after the web editor's wait limit.
+    fn restarting(&mut self) {
+        let Some(Recovering::Restarting(since)) = self.recovery else {
+            self.recovery = Some(Recovering::Restarting(Instant::now()));
+            self.notice(
+                "The session is restarting: its driver is coming back by itself. \
+                 Queued statements wait and run when it is back.",
+            );
+            return;
+        };
+        if since.elapsed() >= session::RESTART_WAIT_LIMIT && !self.queue.is_empty() {
+            let skipped = self.queue.len();
+            self.queue.clear();
+            self.notice(format!(
+                "The session is still restarting, so {skipped} queued statement(s) were not sent. \
+                 Run them again when the session is back."
+            ));
+        }
+    }
+
+    /// What the restart put back and did to statements; the held queue
+    /// runs after it.
+    pub fn recovery_read(&mut self, result: Result<SessionQueries, String>) -> Vec<Effect> {
+        self.recovery = None;
+        // A failed read leaves only what the shell saw: the session is back.
+        let found = result.unwrap_or_default();
+        self.entries
+            .push(Entry::Info(recovery::report_lines(&found)));
+        self.start_next()
     }
 
     fn session_dropped(&mut self, why: String) {
@@ -675,6 +747,9 @@ impl ShellState {
         if self.dropped.is_some() && !self.queue.is_empty() {
             self.queue.clear();
             self.notice("The session has stopped · y restarts it, or \\restart");
+            return Vec::new();
+        }
+        if self.is_recovering() {
             return Vec::new();
         }
         let Some(next) = self.queue.pop_front() else {
@@ -762,6 +837,9 @@ impl ShellState {
     }
 
     fn failed(&mut self, statement: String, error: &str) -> Vec<Effect> {
+        if session::is_restarting_refusal(error) {
+            return self.refused_while_restarting(statement);
+        }
         self.entries.push(Entry::Error {
             message: readable_error(error),
             statement: Some(statement),
@@ -780,6 +858,17 @@ impl ShellState {
         }
         // Other wordings may also mean the session is gone; ask.
         vec![Effect::CheckSession]
+    }
+
+    /// Nothing ran: the statement goes back to the head of the queue and is
+    /// sent when the session is back.
+    fn refused_while_restarting(&mut self, statement: String) -> Vec<Effect> {
+        self.queue.push_front(Queued {
+            sql: statement,
+            view: self.view,
+        });
+        self.notice("The session is restarting. This statement will be sent when it is back.");
+        self.session_state_is(session::RESTARTING.to_string())
     }
 
     fn catalog_read(&mut self, result: Result<Catalog, String>) {
@@ -1128,6 +1217,96 @@ mod tests {
             "the answer is not typed into the input"
         );
         assert_eq!(s.submit("\\restart"), vec![Effect::Restart]);
+    }
+
+    const RESTART_REFUSAL: &str = "POST https://x/lakehouse/submitquery → HTTP 503 Service Unavailable (retry after 5s): The lakehouse session is restarting. Try again in a few seconds.";
+
+    #[test]
+    fn a_restarting_session_keeps_the_queue_and_is_not_offered_a_restart() {
+        let mut s = state();
+        assert!(s.session_state_is("Restarting".into()).is_empty());
+        assert!(s.dropped.is_none(), "a recovering session is not gone");
+        assert!(last_notice(&s).contains("coming back by itself"));
+        assert!(
+            s.submit("select 1; select 2;").is_empty(),
+            "statements wait for the session"
+        );
+        assert_eq!(
+            s.session_state_is("Running".into()),
+            vec![Effect::ReadRecovery]
+        );
+        assert!(
+            s.submit("select 3;").is_empty(),
+            "held until the report is read"
+        );
+        let effects = s.recovery_read(Ok(SessionQueries::default()));
+        assert_eq!(effects, vec![Effect::Run("select 1".into())]);
+        assert!(s.entries.iter().any(
+            |e| matches!(e, Entry::Info(lines) if lines[0] == "Session restarted. It is running again.")
+        ));
+        assert_eq!(
+            s.finish(Done::Ran(rows_outcome(false))),
+            vec![Effect::Run("select 2".into())]
+        );
+    }
+
+    #[test]
+    fn a_statement_refused_during_a_restart_is_sent_again_when_the_session_is_back() {
+        let mut s = state();
+        s.submit("select 1; select 2;");
+        let effects = s.finish(Done::Failed {
+            statement: "select 1".into(),
+            error: RESTART_REFUSAL.into(),
+        });
+        assert!(effects.is_empty(), "{effects:?}");
+        assert_eq!(s.session_state, "Restarting");
+        assert!(s.dropped.is_none());
+        assert!(
+            !s.entries.iter().any(|e| matches!(e, Entry::Error { .. })),
+            "nothing ran, so nothing failed"
+        );
+        assert_eq!(
+            s.session_state_is("Running".into()),
+            vec![Effect::ReadRecovery]
+        );
+        let found = crate::sql::recovery::parse(&json!({
+            "queries": [{"status": "FAILED", "interrupted": true, "attempt": 1,
+                         "interruption": {"statementKind": "write", "committed": true},
+                         "statement": "INSERT INTO t VALUES (1)"}],
+            "recovery": {"driverStartCount": 2, "restored": {"setting": 2}, "notRestored": []}
+        }));
+        assert_eq!(
+            s.recovery_read(Ok(found)),
+            vec![Effect::Run("select 1".into())]
+        );
+        let report = s
+            .entries
+            .iter()
+            .find_map(|e| match e {
+                Entry::Info(lines) => Some(lines.join("\n")),
+                _ => None,
+            })
+            .unwrap();
+        assert!(
+            report.contains("What was set in it is back: 2 settings"),
+            "{report}"
+        );
+        assert!(
+            report.contains("INSERT INTO t VALUES (1): its changes were saved"),
+            "{report}"
+        );
+    }
+
+    #[test]
+    fn a_failed_recovery_read_still_runs_the_held_queue() {
+        let mut s = state();
+        s.session_state_is("Restarting".into());
+        s.submit("select 1;");
+        s.session_state_is("Running".into());
+        assert_eq!(
+            s.recovery_read(Err("HTTP 404".into())),
+            vec![Effect::Run("select 1".into())]
+        );
     }
 
     #[test]

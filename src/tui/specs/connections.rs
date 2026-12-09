@@ -57,6 +57,7 @@ pub(crate) const TYPE_LABELS: &[(&str, &str)] = &[
     ("XAI", "xAI"),
     ("MCP", "MCP Server"),
     ("GZAGENT", "Groundzero Agents"),
+    ("GZFLOW", "Groundzero Flows"),
     ("ONTOLOGY", "Ontology Import"),
     ("EXASOL", "Exasol"),
     ("ORACLE", "Oracle"),
@@ -130,6 +131,8 @@ const CATEGORIES: &[(&str, &str)] = &[
     ("XAI", "AI provider"),
     ("MCP", "AI provider"),
     ("GZAGENT", "AI provider"),
+    // No category keyword matches "gzflow groundzero flows" (connectionsModel.js:33-76).
+    ("GZFLOW", "Data source"),
     ("ONTOLOGY", "Ontology source"),
     ("EXASOL", "Data source"),
     ("ORACLE", "Database"),

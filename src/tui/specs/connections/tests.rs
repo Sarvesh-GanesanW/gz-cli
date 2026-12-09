@@ -464,3 +464,29 @@ fn delete_says_nothing_checks_what_uses_the_connection() {
     );
     assert!(screen.contains("Type GZS3"), "{screen}");
 }
+
+/// Flow Builder's service-account connection (data provider
+/// connectors/GZFLOW.py; web connectionCatalog.js:99, configuredDetails.js:57).
+#[test]
+fn a_flows_connection_is_named_and_its_password_masked() {
+    let mut app = app();
+    app.open_and_focus(resource("Connections", "Connections"));
+    answer(
+        &mut app,
+        json!([{"Id": 1400, "Name": "FlowBot", "type": "GZFLOW", "modified_by": "robin", "modified_on": RECENT}]),
+    );
+    let grid = app.view().unwrap().grid();
+    assert_eq!(grid.rows[0][1..3], ["Groundzero Flows", "Data source"]);
+    select(&mut app, "FlowBot");
+    press(&mut app, &[KeyCode::Enter]);
+    answer(
+        &mut app,
+        json!([{"name": "FlowBot", "type": "GZFLOW", "description": null,
+                "config": {"username": "flow-svc", "password": "hunter2-should-not-show"}}]),
+    );
+    let screen = draw(&mut app, 110, 40);
+    assert!(screen.contains("Groundzero Flows"), "{screen}");
+    assert!(screen.contains("flow-svc"), "{screen}");
+    assert!(screen.contains("Password"), "{screen}");
+    assert!(!screen.contains("hunter2"), "{screen}");
+}

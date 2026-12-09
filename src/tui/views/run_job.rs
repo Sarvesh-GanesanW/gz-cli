@@ -60,6 +60,15 @@ static RUN_FORM: FormSpec = FormSpec {
         )
         .default("{config.minimumWorkers|$defaultWorkers}")
         .hint("Spark runtimes only; others run one worker"),
+        FormField::new(
+            "max_workers",
+            "Maximum workers",
+            FieldKind::Number {
+                min: Some(1.0),
+                max: Some(1000.0),
+            },
+        )
+        .hint("Empty keeps the job's saved maximum; Spark runtimes only"),
     ],
 };
 
@@ -134,6 +143,7 @@ impl RunJob {
             compute: values["compute"].as_str()?.parse().ok()?,
             rte: values["rte"].as_str()?.to_string(),
             workers: values["workers"].as_u64().map(|w| w as u32),
+            max_workers: values["max_workers"].as_u64().map(|w| w as u32),
             gpu: None,
         })
     }
@@ -407,6 +417,24 @@ mod tests {
                    "rteName": "gz-rte-duckdb-sklearn:1.0.0", "minimumWorkers": 3, "gpuSize": 0,
                    "subJobIds": [1007], "subJobNames": ["child"]})
         );
+    }
+
+    #[test]
+    fn a_maximum_worker_count_is_sent_as_maximum_workers() {
+        let mut app = opened();
+        press(
+            &mut app,
+            &[
+                KeyCode::Tab,
+                KeyCode::Tab,
+                KeyCode::Tab,
+                KeyCode::Char('8'),
+                KeyCode::Enter,
+                KeyCode::Enter,
+            ],
+        );
+        let run = request_to(&app, "/etl/job");
+        assert_eq!(run.body.unwrap()["maximumWorkers"], 8);
     }
 
     #[test]

@@ -13,6 +13,7 @@ use serde_json::{json, Value};
 
 use crate::cmd::seg;
 use crate::http::ApiClient;
+use crate::sql::recovery;
 use crate::sql::results::{self, Page, Reply};
 
 const SVC: &str = "lakehouse";
@@ -23,6 +24,22 @@ pub const PAGE_SIZE: u32 = 100;
 const POLL_FAST: Duration = Duration::from_millis(500);
 const POLL_SLOW: Duration = Duration::from_secs(2);
 const FAST_POLLS: u32 = 10;
+/// A session whose driver is coming back by itself
+/// (groundzero-iceberg-provider-api iceberg/session_state.py:23,121).
+pub const RESTARTING: &str = "Restarting";
+pub const RUNNING: &str = "Running";
+/// The provider's answer to a statement sent while the driver restarts
+/// (app_routes/lakehouse_queries.py:88-103: HTTP 503, `restarting: true`).
+const RESTARTING_REFUSAL: &str = "The lakehouse session is restarting";
+/// How long a statement waits for a restarting session before it is given
+/// up on, as in the web editor (lakehouseRecoveryModel.js:11).
+pub const RESTART_WAIT_LIMIT: Duration = Duration::from_secs(5 * 60);
+/// The provider's `retryAfterSeconds`, used when its header is missing.
+const RESTART_RETRY: Duration = Duration::from_secs(5);
+/// Said when a statement waited out [`RESTART_WAIT_LIMIT`] without being sent
+/// (lakehouseRecoveryModel.js:18).
+pub const RESTART_WAIT_ENDED: &str =
+    "The session is still restarting, so this statement was not sent. Run it again when the session is back.";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Warehouse {
@@ -106,7 +123,7 @@ impl Lakehouse {
             .collect())
     }
 
-    /// `Starting`, `Running`, `Stopping`, or `Stopped`.
+    /// `Starting`, `Restarting`, `Running`, `Stopping`, or `Stopped`.
     pub async fn session_state(&self, session: &str) -> Result<String> {
         let path = format!("/lakehouse/sessionstate/{}", seg(session));
         let value = self
@@ -117,6 +134,19 @@ impl Lakehouse {
             .as_str()
             .unwrap_or("Stopped")
             .to_string())
+    }
+
+    /// The caller's running and interrupted statements in the session and
+    /// its last recovery report (app_routes/session_state.py:65; web
+    /// Utils/lakehouseSessionApi.js:39-60). It answers while the driver is
+    /// down.
+    pub async fn session_queries(&self, session: &str) -> Result<recovery::SessionQueries> {
+        let path = format!("/lakehouse/sessionqueries/{}", seg(session));
+        let value = self
+            .http
+            .request_json(SVC, Method::GET, &path, &[], None)
+            .await?;
+        Ok(recovery::parse(&value["response"]))
     }
 
     /// Starts a session; the server answers once the session is ready.
@@ -191,6 +221,34 @@ impl Lakehouse {
             reply,
             elapsed: started.elapsed(),
         })
+    }
+
+    /// [`Self::run`], sending the statement again while the provider turns it
+    /// away because the session is restarting, for up to
+    /// [`RESTART_WAIT_LIMIT`]. For callers with nothing to show meanwhile
+    /// (scripts, the TUI's SQL view); the shell queues instead.
+    pub async fn run_through_restart(
+        &self,
+        session: &str,
+        warehouse: &str,
+        statement: &str,
+        running: &RunningQuery,
+    ) -> Result<Outcome> {
+        let started = Instant::now();
+        loop {
+            let error = match self.run(session, warehouse, statement, running).await {
+                Ok(outcome) => return Ok(outcome),
+                Err(err) => err,
+            };
+            let text = format!("{error:#}");
+            if !is_restarting_refusal(&text) {
+                return Err(error);
+            }
+            if started.elapsed() >= RESTART_WAIT_LIMIT {
+                bail!(RESTART_WAIT_ENDED);
+            }
+            tokio::time::sleep(restart_retry(&text)).await;
+        }
     }
 
     /// Polls a running query until it finishes; errors if it fails or is
@@ -278,6 +336,29 @@ impl Lakehouse {
             .await
             .map(|_| ())
     }
+}
+
+/// Whether a session in `status` can take statements now or soon: running,
+/// or restarting by itself (its record brings its settings back).
+pub fn is_reusable(status: &str) -> bool {
+    status == RUNNING || status == RESTARTING
+}
+
+/// Whether a submit failed only because the session's driver is restarting:
+/// nothing ran, and the same statement can be sent again.
+pub fn is_restarting_refusal(error: &str) -> bool {
+    error.contains(RESTARTING_REFUSAL)
+}
+
+/// How long the provider asked to wait (` (retry after 5s)` from the HTTP
+/// layer), at least a second.
+fn restart_retry(error: &str) -> Duration {
+    error
+        .split_once("(retry after ")
+        .and_then(|(_, rest)| rest.split_once("s)"))
+        .and_then(|(secs, _)| secs.parse::<u64>().ok())
+        .map(|secs| Duration::from_secs(secs.max(1)))
+        .unwrap_or(RESTART_RETRY)
 }
 
 fn set_running(running: &RunningQuery, query: Option<String>) {

@@ -191,8 +191,13 @@ const RUN_COLUMNS: &[&str] = &[
 ];
 
 /// A job's runs, newest first, from the history the web app's run panel
-/// reads. The gateway's own `/etl/etlJobs/jobs/{id}/runs` is shadowed by the
-/// `/jobs/{project}/{id}` route and never answers.
+/// reads (ground-zero JobCodeEditor/runHistory/useJobRunHistory.js:
+/// `getExecutionConsumptionMetrics` with `workloadType: 'job'`). The
+/// project-manager's `/etl/etlJobs/jobs/{id}/runs` answers too (Gen2
+/// amplify/functions/project-manager/src/src/controllers/jobs/index.mjs:32-38,
+/// registered before `/jobs/{project}/{id}`), but only with the raw
+/// `fn_r_etlJobRunsByJobId` rows; the metrics history also carries duration,
+/// who started the run and its usage, and is paged.
 async fn job_runs(rt: &Runtime, job: &str) -> Result<()> {
     let job_id = job
         .parse::<i64>()

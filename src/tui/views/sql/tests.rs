@@ -136,3 +136,48 @@ async fn prepare_finds_the_warehouse_id_and_lists_computes() {
     assert!(seen[0].starts_with("GET /lakehouse/warehouse HTTP/1.1"));
     assert!(seen[1].starts_with("GET /rte/compute HTTP/1.1"));
 }
+
+#[test]
+fn a_restarting_session_is_reused_and_the_run_says_it_waits_for_it() {
+    let mut app = opened();
+    answer_task(
+        &mut app,
+        json!({"warehouseId": 1117, "session": "s-9", "sessionStatus": "Restarting", "computes": []}),
+    );
+    assert_eq!(last_task(&app).label, "run a lakehouse query");
+    let screen = draw(&mut app, 120, 12);
+    assert!(
+        screen.contains("The session is restarting by itself"),
+        "{screen}"
+    );
+    answer_task(&mut app, rows());
+    assert!(draw(&mut app, 120, 12).contains("Session s-9 is running"));
+}
+
+/// A remembered session whose driver is restarting is kept, not replaced by
+/// a new one: no compute sizes are read.
+#[tokio::test]
+async fn prepare_keeps_a_remembered_session_that_is_restarting() {
+    let (base, server) = test_stub::serve(vec![
+        Canned::json(r#"{"status": 200, "response": [{"id": 1117, "name": "Lineage"}]}"#),
+        Canned::json(
+            r#"{"status": 200, "response": {"sessionId": "s1", "sessionStatus": "Restarting"}}"#,
+        ),
+    ])
+    .await;
+    let mut config = crate::config::Config::default();
+    let profile = config.profiles.entry("t".into()).or_default();
+    profile.sql_session = Some("s1".into());
+    profile.sql_session_warehouse = Some("Lineage".into());
+    let resolved = crate::config::resolve(&config, Some("t"), Some(base), Some("tok".into()));
+    let client = ApiClient::new(resolved, crate::output::OutputFormat::Json, true, 0, 5).unwrap();
+    let answer = prepare(client, "Lineage").await.unwrap();
+    assert_eq!(answer["session"], "s1");
+    assert_eq!(answer["sessionStatus"], "Restarting");
+    let seen = server.await.unwrap();
+    assert!(
+        seen[1].starts_with("GET /lakehouse/sessionstate/s1 "),
+        "{}",
+        seen[1]
+    );
+}

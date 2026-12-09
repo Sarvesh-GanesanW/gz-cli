@@ -12,6 +12,7 @@ pub mod history;
 pub mod menu;
 pub mod meta;
 mod parquet_out;
+pub mod recovery;
 pub mod render;
 pub mod results;
 pub mod save;
@@ -44,6 +45,9 @@ use state::{Done, Effect, SaveSource, ShellState};
 const FRAME: Duration = Duration::from_millis(50);
 /// How often the shell re-reads the session state for the mode line.
 const SESSION_CHECK: Duration = Duration::from_secs(30);
+/// How often a restarting session is asked whether it is back: the
+/// provider's `retryAfterSeconds` (app_routes/lakehouse_queries.py:87).
+const RECOVERY_CHECK: Duration = Duration::from_secs(5);
 /// Most pages read for an export or a script's full result.
 const MAX_PAGES: u32 = 1000;
 /// Width used for tables when output is not a terminal.
@@ -167,7 +171,7 @@ impl Runner {
     pub async fn rows(&self, statement: &str) -> Result<Page> {
         let outcome = self
             .lake
-            .run(
+            .run_through_restart(
                 &self.connection.session,
                 &self.connection.warehouse.name,
                 statement,
@@ -222,7 +226,11 @@ async fn connect(
     )?;
 
     if let Some(id) = reusable_session(profile, &warehouse) {
-        if lake.session_state(&id).await.ok().as_deref() == Some("Running") {
+        if lake
+            .session_state(&id)
+            .await
+            .is_ok_and(|state| session::is_reusable(&state))
+        {
             return Ok(Connection {
                 session: id,
                 compute: profile.sql_compute.clone().unwrap_or_else(|| "?".into()),
@@ -486,7 +494,7 @@ async fn run_script(
     let mut collected: Vec<Value> = Vec::new();
     for statement in script_statements(text) {
         let outcome = match lake
-            .run(
+            .run_through_restart(
                 &connection.session,
                 &connection.warehouse.name,
                 &statement,
@@ -549,6 +557,8 @@ enum Message {
     Done(Done),
     Cancelled(Result<(), String>),
     SessionState(String),
+    /// What a restarted session put back and interrupted.
+    Recovery(Result<recovery::SessionQueries, String>),
     /// Progress on long work, for the spinner.
     Progress(String),
     /// Something went wrong beside the work itself.
@@ -610,6 +620,8 @@ impl Shell<'_> {
         let mut ticker = tokio::time::interval(FRAME);
         let mut session_check = tokio::time::interval(SESSION_CHECK);
         session_check.tick().await;
+        let mut recovery_check = tokio::time::interval(RECOVERY_CHECK);
+        recovery_check.tick().await;
         self.spawn_effect(Effect::LoadCatalog, &tx);
         loop {
             let (cols, rows) = InlineTerm::size()?;
@@ -633,11 +645,15 @@ impl Shell<'_> {
                         effects.extend(state.finish(done));
                     }
                     Message::Cancelled(result) => state.cancelled(result),
-                    Message::SessionState(value) => state.session_state_is(value),
+                    Message::SessionState(value) => effects.extend(state.session_state_is(value)),
+                    Message::Recovery(result) => effects.extend(state.recovery_read(result)),
                     Message::Progress(label) => state.progress(label),
                     Message::Warning(text) => state.warn(text),
                 },
                 _ = session_check.tick() => self.spawn_effect(Effect::CheckSession, &tx),
+                _ = recovery_check.tick(), if state.is_recovering() => {
+                    self.spawn_effect(Effect::CheckSession, &tx);
+                }
                 _ = ticker.tick() => {
                     state.on_tick();
                     while event::poll(Duration::ZERO).unwrap_or(false) {
@@ -719,6 +735,15 @@ impl Shell<'_> {
                     if let Ok(value) = lake.session_state(&session).await {
                         let _ = tx.send(Message::SessionState(value));
                     }
+                });
+            }
+            Effect::ReadRecovery => {
+                tokio::spawn(async move {
+                    let result = lake
+                        .session_queries(&session)
+                        .await
+                        .map_err(|e| format!("{e:#}"));
+                    let _ = tx.send(Message::Recovery(result));
                 });
             }
             Effect::Restart => {

@@ -959,6 +959,14 @@ pub struct RunChoiceArgs {
     pub rte: String,
     #[arg(long, help = "Override the job's minimum workers")]
     pub workers: Option<u32>,
+    /// The ETL provider takes 1 to 1000 (utils/run_settings.py
+    /// `spark_workers`, dataset_run_setup.py `SPARK_WORKER_LIMIT`).
+    #[arg(
+        long,
+        value_parser = clap::value_parser!(u32).range(1..=1000),
+        help = "Override the job's maximum workers, 1 to 1000 (Spark scales up to it)"
+    )]
+    pub max_workers: Option<u32>,
     #[arg(long, help = "Override the job's GPU size")]
     pub gpu: Option<u32>,
 }

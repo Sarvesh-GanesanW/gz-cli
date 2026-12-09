@@ -54,9 +54,14 @@ fn read_request(stream: &mut TcpStream) -> Option<Recorded> {
 }
 
 fn respond(stream: &mut TcpStream, status: &str, body: &Value) {
+    respond_with(stream, status, "", body);
+}
+
+/// `headers`: extra header lines, each ending in `\r\n`.
+fn respond_with(stream: &mut TcpStream, status: &str, headers: &str, body: &Value) {
     let text = body.to_string();
     let reply = format!(
-        "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{text}",
+        "HTTP/1.1 {status}\r\nContent-Type: application/json\r\n{headers}Content-Length: {}\r\nConnection: close\r\n\r\n{text}",
         text.len()
     );
     stream.write_all(reply.as_bytes()).ok();
@@ -70,6 +75,10 @@ enum Ending {
     Stored,
     Fails,
     Cancelled,
+    /// The session's driver is restarting: its state says so and the first
+    /// submit is turned away, as the provider does
+    /// (app_routes/lakehouse_queries.py:88-103).
+    Restarting,
 }
 
 fn stub_lakehouse(ending: Ending) -> (String, Arc<Mutex<Vec<Recorded>>>) {
@@ -78,6 +87,7 @@ fn stub_lakehouse(ending: Ending) -> (String, Arc<Mutex<Vec<Recorded>>>) {
     let log = Arc::new(Mutex::new(Vec::new()));
     let seen = log.clone();
     std::thread::spawn(move || {
+        let mut submits = 0;
         for stream in listener.incoming() {
             let Ok(mut stream) = stream else { continue };
             let Some(request) = read_request(&mut stream) else {
@@ -102,6 +112,30 @@ fn stub_lakehouse(ending: Ending) -> (String, Arc<Mutex<Vec<Recorded>>>) {
                 ("POST", "/lakehouse/startsession") => {
                     json!({"status": 200, "response": {"sessionId": "s1"}})
                 }
+                ("GET", "/lakehouse/sessionstate/s1") => {
+                    let status = match ending {
+                        Ending::Restarting => "Restarting",
+                        _ => "Running",
+                    };
+                    json!({"status": 200, "response": {"sessionId": "s1", "sessionStatus": status}})
+                }
+                ("POST", "/lakehouse/submitquery")
+                    if matches!(ending, Ending::Restarting) && submits == 0 =>
+                {
+                    submits += 1;
+                    let refusal = json!({"status": 503, "response": {
+                        "message": "The lakehouse session is restarting. Try again in a few seconds.",
+                        "restarting": true,
+                        "retryAfterSeconds": 1,
+                    }, "queryExecutionId": "q0"});
+                    respond_with(
+                        &mut stream,
+                        "503 Service Unavailable",
+                        "Retry-After: 1\r\n",
+                        &refusal,
+                    );
+                    continue;
+                }
                 ("POST", "/lakehouse/submitquery") => match ending {
                     Ending::Stored => json!({
                         "status": 200,
@@ -116,7 +150,7 @@ fn stub_lakehouse(ending: Ending) -> (String, Arc<Mutex<Vec<Recorded>>>) {
                 },
                 ("GET", "/lakehouse/querystatus/s1/q1") => {
                     let status = match ending {
-                        Ending::Succeeds | Ending::Stored => {
+                        Ending::Succeeds | Ending::Stored | Ending::Restarting => {
                             json!({"status": "SUCCEEDED", "totalRecords": 2})
                         }
                         Ending::Fails => {
@@ -393,5 +427,44 @@ fn needs_a_warehouse_when_nothing_is_remembered() {
     assert!(
         stderr.contains("pass --warehouse NAME (have: GZWarehousePROD, Lineage)"),
         "{stderr}"
+    );
+}
+
+#[test]
+fn a_restarting_session_is_reused_and_its_refused_statement_sent_again() {
+    let dir = temp_dir("restarting");
+    std::fs::create_dir_all(dir.join("config/gz")).unwrap();
+    std::fs::write(
+        dir.join("config/gz/config.toml"),
+        "[profiles.sql-test]\nsql_warehouse = \"Lineage\"\nsql_compute = \"mini\"\nsql_session = \"s1\"\nsql_session_warehouse = \"Lineage\"\n",
+    )
+    .unwrap();
+    let (base, log) = stub_lakehouse(Ending::Restarting);
+    let mut child = gz(&dir, &base)
+        .args(["-o", "csv", "sql", "--keep-session"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child.stdin.take().unwrap().write_all(b"select 1;").unwrap();
+    let out = child.wait_with_output().unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(String::from_utf8_lossy(&out.stdout).contains("\"a,b\",1.500000"));
+    assert_eq!(
+        requests(&log),
+        vec![
+            "GET /lakehouse/warehouse",
+            "GET /lakehouse/sessionstate/s1",
+            "POST /lakehouse/submitquery",
+            "POST /lakehouse/submitquery",
+            "GET /lakehouse/querystatus/s1/q1",
+            "GET /lakehouse/queryresults/s1/q1",
+        ],
+        "no new session is started beside the restarting one"
     );
 }
