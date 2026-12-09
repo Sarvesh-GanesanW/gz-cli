@@ -212,6 +212,8 @@ struct Leg {
     status: Option<String>,
     error: Option<String>,
     cancelled: bool,
+    /// Why the server cut the answer short (`generation_limit`), if it did.
+    cut_short: Option<String>,
     /// Subagents that finished this leg: name, status, summary.
     finished: Vec<(String, String, String)>,
 }
@@ -235,6 +237,8 @@ pub struct Session {
     /// Documents attached in this conversation; resent every turn, as the
     /// web app does, so the model keeps seeing them.
     documents: Vec<String>,
+    /// The file types a mention uploads instead of inlining.
+    upload_types: attachments::UploadTypes,
     /// Whether the chat may start subagents (`/subagents off` sends
     /// `subagents: false`).
     subagents_enabled: bool,
@@ -345,6 +349,7 @@ impl Session {
             steering,
             model: None,
             documents: Vec::new(),
+            upload_types: attachments::UploadTypes::default(),
             subagents_enabled: true,
             auto_compact: None,
             subagent_names: HashMap::new(),
@@ -505,7 +510,19 @@ impl Session {
     /// Resolves mentions (files, folders and skills) and pasted images in
     /// `text` (see [`attachments::prepare`]); nothing is uploaded yet.
     pub fn prepare(&self, text: &str, images: &[PathBuf]) -> Result<PreparedTurn> {
-        attachments::prepare(&self.sandbox, text, images, &self.mentionable_skills())
+        attachments::prepare(
+            &self.sandbox,
+            text,
+            images,
+            &self.mentionable_skills(),
+            &self.upload_types,
+        )
+    }
+
+    /// The file types mentions upload instead of inlining, from the chat
+    /// server's capabilities.
+    pub fn set_upload_types(&mut self, upload_types: attachments::UploadTypes) {
+        self.upload_types = upload_types;
     }
 
     /// Skills an `@name` mention may ask for: none when the server can't
@@ -853,7 +870,11 @@ impl Session {
                         TurnEnd::Failed(stream::failure_reason(status, None).unwrap_or_default())
                     }
                     Some("cancelled") => TurnEnd::Cancelled,
-                    _ => TurnEnd::Completed,
+                    // The run says completed, but the answer is not whole.
+                    _ => match leg.cut_short {
+                        Some(why) => TurnEnd::Failed(stream::cut_short_message(&why)),
+                        None => TurnEnd::Completed,
+                    },
                 });
             };
             let next = run_id_of(&resumed, Some(&run_id))?;
@@ -972,6 +993,7 @@ impl Session {
         on_event: &mut (dyn FnMut(AssistantEvent) + Send),
     ) -> Result<()> {
         let path = format!("/chat/runs/{}/events", seg(run_id));
+        let web_origin = self.http.resolved().web_url();
         stream::read_run(&self.http, CHAT, &path, last_id, |_, event| {
             crate::timing::mark("first event");
             match event {
@@ -1022,6 +1044,10 @@ impl Session {
                 RunEvent::ClientToolRequest(call) => leg.client_calls.push(call),
                 RunEvent::Approval(interrupt) => leg.approval = Some(interrupt),
                 RunEvent::Error(why) => leg.error = Some(why),
+                RunEvent::GenerationLimit(why) => leg.cut_short = Some(why),
+                RunEvent::Redirect(redirect) => {
+                    on_event(AssistantEvent::Notice(redirect.line(web_origin.as_deref())))
+                }
                 RunEvent::Cancelled => leg.cancelled = true,
                 RunEvent::Status(status) => {
                     let stop = RunEvent::is_terminal_status(&status) && status != "completed";

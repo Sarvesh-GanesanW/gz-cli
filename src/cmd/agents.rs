@@ -4,6 +4,7 @@ use reqwest::Method;
 use serde_json::{json, Value};
 
 use crate::cli::{AgentsAction, ChatAction, GrantScope};
+use crate::cmd::chat_continue;
 use crate::cmd::stream::{self, Outcome};
 use crate::cmd::sub_agents;
 use crate::cmd::{new_uuid, read_text_arg, seg, Runtime};
@@ -13,6 +14,13 @@ const AGENTS: &str = "agents";
 const CHAT: &str = "chat";
 const TITLE_CHARS: usize = 60;
 const PAUSED_STATUS: &str = "interrupted";
+/// The log analysis route's canonical spelling; `/chat/analyze-logs` is a
+/// hidden alias (gz-chat-eks api/routes/log_analysis.py).
+const ANALYSE_LOGS: &str = "/chat/analyse-logs";
+/// The import field that accepts losing an agent's delegates; the 409
+/// `PublicationDelegationNotPortable` asks for it by name (agent builder
+/// services/publications.py `_require_delegation_removal_acknowledged`).
+const DELEGATION_FIELD: &str = "acknowledgeDelegationRemoval";
 
 pub async fn agents(rt: &Runtime, action: &AgentsAction) -> Result<()> {
     let agent = |id: &str, rest: &str| format!("/v1/agents/{}{rest}", seg(id));
@@ -222,10 +230,16 @@ pub async fn agents(rt: &Runtime, action: &AgentsAction) -> Result<()> {
             project,
             on_conflict,
             name,
+            accept_delegation_removal,
         } => {
-            let body = import_body(*project, on_conflict, name.as_deref());
-            let path = format!("/v1/admin/publications/{}/import", seg(publication));
-            rt.send(AGENTS, Method::POST, &path, body).await
+            let request = ImportRequest {
+                publication,
+                project: *project,
+                on_conflict,
+                name: name.as_deref(),
+                accept_delegation_removal: *accept_delegation_removal,
+            };
+            import_publication(rt, &request).await
         }
         AgentsAction::RunGovernance { id, run } => {
             rt.get(
@@ -281,12 +295,105 @@ pub async fn agents(rt: &Runtime, action: &AgentsAction) -> Result<()> {
     }
 }
 
-fn import_body(project: u64, on_conflict: &str, name: Option<&str>) -> Value {
-    let mut body = json!({"projectId": project, "conflictStrategy": on_conflict});
-    if let Some(name) = name {
-        body["targetName"] = json!(name);
+/// `gz agents import-publication`'s arguments.
+struct ImportRequest<'a> {
+    publication: &'a str,
+    project: u64,
+    on_conflict: &'a str,
+    name: Option<&'a str>,
+    accept_delegation_removal: bool,
+}
+
+impl ImportRequest<'_> {
+    /// The agent builder's `PublicationImport` body (schemas.py), as the web
+    /// import dialog sends it (agentImportDialog.js `runImport`).
+    fn body(&self) -> Value {
+        let mut body = json!({"projectId": self.project, "conflictStrategy": self.on_conflict});
+        if let Some(name) = self.name {
+            body["targetName"] = json!(name);
+        }
+        if self.accept_delegation_removal {
+            body[DELEGATION_FIELD] = json!(true);
+        }
+        body
     }
-    body
+
+    /// The same command with the flag that accepts losing the delegates.
+    fn accepting_command(&self) -> String {
+        let mut command = format!(
+            "gz agents import-publication {} --project {}",
+            self.publication, self.project
+        );
+        if self.on_conflict != "fail" {
+            command.push_str(&format!(" --on-conflict {}", self.on_conflict));
+        }
+        if let Some(name) = self.name {
+            command.push_str(&format!(" --name {name}"));
+        }
+        command + " --accept-delegation-removal"
+    }
+}
+
+/// Installs a catalog agent. An agent that delegates to sub-agents or team
+/// members is refused (409) unless the caller accepts that they can't come
+/// along, since they live on the agent's source site.
+async fn import_publication(rt: &Runtime, request: &ImportRequest<'_>) -> Result<()> {
+    let path = format!("/v1/admin/publications/{}/import", seg(request.publication));
+    let reply = rt
+        .http
+        .request_json(AGENTS, Method::POST, &path, &[], Some(request.body()))
+        .await;
+    let imported = match reply {
+        Ok(imported) => imported,
+        Err(err) => match delegation_refusal(&format!("{err:#}"), &request.accepting_command()) {
+            Some(explained) => anyhow::bail!("{explained}"),
+            None => return Err(err),
+        },
+    };
+    let dropped = removed_delegates(&imported["removed_delegation"]);
+    if let (OutputFormat::Table, Some(dropped)) = (rt.format, dropped) {
+        output::warn(&format!("installed without its delegates: {dropped}"));
+    }
+    rt.show(imported).await
+}
+
+/// For the 409 `PublicationDelegationNotPortable`, the server's own account
+/// of what the import would drop (its message names the delegates) and the
+/// gz flag that accepts it; `None` for any other failure. gz's HTTP errors
+/// keep the server's message, not its code, so the refusal is known by the
+/// request field the message asks for.
+fn delegation_refusal(error: &str, command: &str) -> Option<String> {
+    let message = crate::http::readable_error(error);
+    if !message.contains(DELEGATION_FIELD) {
+        return None;
+    }
+    // "HTTP 409 Conflict: <server message>"
+    let reason = match message.split_once(": ") {
+        Some((status, detail)) if status.starts_with("HTTP ") => detail,
+        _ => message.as_str(),
+    };
+    let what = reason
+        .split_once(" Import again")
+        .map_or(reason, |(what, _)| what)
+        .trim();
+    Some(format!(
+        "{what}\nThe import would install the agent without them. To accept that, run:\n  {command}"
+    ))
+}
+
+/// The aliases of a `removed_delegation` record (`{subAgents, team}`, agent
+/// builder services/publications.py `_import_response`): team members when
+/// the agent leads a team, else its sub-agents.
+fn removed_delegates(removed: &Value) -> Option<String> {
+    let delegates = match removed["team"]["members"].as_array() {
+        Some(members) => members,
+        None => removed["subAgents"].as_array()?,
+    };
+    let aliases: Vec<&str> = delegates
+        .iter()
+        .filter_map(|delegate| delegate["alias"].as_str())
+        .collect();
+    (!aliases.is_empty()).then(|| aliases.join(", "))
 }
 
 /// Starts the run in the background, then streams its events — the same
@@ -450,11 +557,13 @@ pub async fn chat(rt: &Runtime, action: &ChatAction) -> Result<()> {
             )
             .await
         }
-        ChatAction::List { search } => {
-            let mut query = vec![("assistantMode".to_string(), "chat".to_string())];
-            if let Some(term) = search {
-                query.push(("search".to_string(), term.clone()));
-            }
+        ChatAction::List {
+            search,
+            entity_type,
+            entity_id,
+        } => {
+            let scope = entity_type.as_deref().zip(entity_id.as_deref());
+            let query = list_query(search.as_deref(), scope);
             let value = rt
                 .http
                 .request_json(CHAT, Method::GET, "/chat/conversations", &query, None)
@@ -590,15 +699,48 @@ pub async fn chat(rt: &Runtime, action: &ChatAction) -> Result<()> {
             rt.send(CHAT, Method::POST, "/chat/enhance-prompt", body)
                 .await
         }
-        ChatAction::AnalyseLogs { body } => {
-            rt.call(CHAT, Method::POST, "/chat/analyze-logs", body, None)
-                .await
+        ChatAction::AnalyseLogs { logs, data } => {
+            analyse_logs(rt, logs.as_deref(), data.as_deref()).await
         }
-        ChatAction::Lineage { body } => {
-            rt.call(CHAT, Method::POST, "/chat/data-lineage", body, None)
-                .await
+        ChatAction::Lineage { asset } => {
+            let path = format!("/chat/data-lineage/assets/{asset}/insight");
+            rt.send_empty(CHAT, Method::POST, &path).await
         }
     }
+}
+
+/// `GET /chat/conversations` query: chats from the home page, or with
+/// `scope` (entity type and id) the assistant chats of one page, which the
+/// server keeps under the `codegenie` surface (web AgentZero.js history,
+/// gz-chat-eks conversations.py `get_all_chats`).
+fn list_query(search: Option<&str>, scope: Option<(&str, &str)>) -> Vec<(String, String)> {
+    let surface = if scope.is_some() { "codegenie" } else { "chat" };
+    let mut query = vec![("assistantMode".to_string(), surface.to_string())];
+    if let Some(term) = search {
+        query.push(("search".to_string(), term.to_string()));
+    }
+    if let Some((kind, id)) = scope {
+        query.push(("entityType".to_string(), kind.to_string()));
+        query.push(("entityId".to_string(), id.to_string()));
+    }
+    query
+}
+
+/// Streams the log diagnosis as it is written. The route answers with an
+/// event stream, not JSON (gz-chat-eks api/routes/log_analysis.py).
+async fn analyse_logs(rt: &Runtime, logs: Option<&str>, data: Option<&str>) -> Result<()> {
+    let logs = logs
+        .map(read_text_arg)
+        .transpose()?
+        .map(|text| json!({"logs": text}));
+    let payload = crate::cmd::merge_body(data, logs)?.context(
+        "say which logs to analyse: --logs @job.log (or --logs @- to read them from stdin)",
+    )?;
+    let outcome = stream::follow_reply(rt, CHAT, ANALYSE_LOGS, payload).await?;
+    if outcome.status.as_deref() == Some(stream::STOPPED_REPLY) && outcome.error.is_none() {
+        anyhow::bail!("the analysis stopped before an answer was finished; try again");
+    }
+    report(rt, &outcome, None)
 }
 
 /// One id uses the single delete (404 when missing); several use the bulk
@@ -675,7 +817,6 @@ async fn ask(
     if prompt.trim().is_empty() {
         anyhow::bail!("the prompt is empty");
     }
-    let is_new = conversation.is_none();
     let conversation_id = conversation.map(str::to_string).unwrap_or_else(new_uuid);
     let mut body = json!({
         "userInput": prompt,
@@ -684,11 +825,17 @@ async fn ask(
         "useRag": false,
         "supportsActionConfirmations": true,
     });
-    if is_new {
-        let name = title
-            .map(str::to_string)
-            .unwrap_or_else(|| default_title(prompt));
-        body["conversationName"] = json!(name);
+    match conversation {
+        None => {
+            let name = title
+                .map(str::to_string)
+                .unwrap_or_else(|| default_title(prompt));
+            body["conversationName"] = json!(name);
+        }
+        Some(id) => chat_continue::apply(
+            &mut body,
+            chat_continue::continued_fields(&rt.http, id).await?,
+        ),
     }
     let run = rt
         .http
@@ -742,6 +889,11 @@ fn report_chat(rt: &Runtime, run_id: &str, outcome: &Outcome, next: Option<&str>
 fn report(rt: &Runtime, outcome: &Outcome, next: Option<&str>) -> Result<()> {
     if let Some(error) = &outcome.error {
         anyhow::bail!("{error}");
+    }
+    // The run ends `completed` even so: a script must not take it as done.
+    if let Some(why) = &outcome.cut_short {
+        let next = next.map(|next| format!("\n{next}")).unwrap_or_default();
+        anyhow::bail!("{}{next}", stream::cut_short_message(why));
     }
     match outcome.status.as_deref() {
         Some(status) if stream::failure_reason(status, None).is_some() => {
@@ -815,13 +967,74 @@ async fn upload(rt: &Runtime, file: &str) -> Result<()> {
 mod tests {
     use super::*;
 
+    fn import(name: Option<&'static str>, accept: bool) -> ImportRequest<'static> {
+        ImportRequest {
+            publication: "pub-1",
+            project: 7,
+            on_conflict: "keep_both",
+            name,
+            accept_delegation_removal: accept,
+        }
+    }
+
     #[test]
     fn import_body_uses_camel_case_fields() {
         assert_eq!(
-            import_body(7, "keep_both", Some("copy")),
+            import(Some("copy"), false).body(),
             json!({"projectId": 7, "conflictStrategy": "keep_both", "targetName": "copy"})
         );
-        assert!(import_body(7, "fail", None).get("targetName").is_none());
+        assert_eq!(
+            import(None, true).body(),
+            json!({"projectId": 7, "conflictStrategy": "keep_both", "acknowledgeDelegationRemoval": true})
+        );
+    }
+
+    #[test]
+    fn a_delegation_refusal_names_what_is_dropped_and_the_flag() {
+        // The agent builder's 409 message (services/publications.py).
+        let error = "POST https://x/v1/admin/publications/pub-1/import → HTTP 409 Conflict: \
+                     This agent delegates to agents on its source site, which this site does \
+                     not have: researcher, writer. Import again with acknowledgeDelegationRemoval \
+                     to install it without them.";
+        let explained =
+            delegation_refusal(error, &import(Some("copy"), false).accepting_command()).unwrap();
+        assert!(
+            explained.starts_with("This agent delegates to agents on its source site, which this site does not have: researcher, writer."),
+            "{explained}"
+        );
+        assert!(explained.contains(
+            "gz agents import-publication pub-1 --project 7 --on-conflict keep_both --name copy --accept-delegation-removal"
+        ), "{explained}");
+        assert!(delegation_refusal("POST x → HTTP 409 Conflict: name taken", "gz …").is_none());
+    }
+
+    #[test]
+    fn removed_delegates_are_team_members_or_sub_agents() {
+        let team = json!({"subAgents": [], "team": {"members": [{"alias": "a"}, {"alias": "b"}]}});
+        assert_eq!(removed_delegates(&team).as_deref(), Some("a, b"));
+        let subs = json!({"subAgents": [{"alias": "c"}], "team": null});
+        assert_eq!(removed_delegates(&subs).as_deref(), Some("c"));
+        assert_eq!(removed_delegates(&Value::Null), None);
+    }
+
+    #[test]
+    fn a_page_filter_lists_that_pages_assistant_chats() {
+        let pairs = |query: Vec<(String, String)>| {
+            query
+                .iter()
+                .map(|(k, v)| format!("{k}={v}"))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(pairs(list_query(None, None)), ["assistantMode=chat"]);
+        assert_eq!(
+            pairs(list_query(Some("sales"), Some(("etlJob", "42")))),
+            [
+                "assistantMode=codegenie",
+                "search=sales",
+                "entityType=etlJob",
+                "entityId=42"
+            ]
+        );
     }
 
     #[test]

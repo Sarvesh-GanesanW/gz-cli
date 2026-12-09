@@ -93,6 +93,7 @@ pub(crate) fn with_catalog() -> UiState {
         subagent_settings: Some(Default::default()),
         local_context: Some(Default::default()),
         team_skills: None,
+        upload_types: Default::default(),
     });
     s
 }

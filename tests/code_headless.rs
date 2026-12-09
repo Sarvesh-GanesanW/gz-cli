@@ -1354,3 +1354,60 @@ fn include_partial_messages_streams_text_as_it_arrives() {
     let whole = lines.iter().find(|l| l["type"] == "assistant").unwrap();
     assert_eq!(whole["text"], "All done.");
 }
+
+#[test]
+fn a_cut_short_answer_is_an_error_result() {
+    let dir = workspace("cut-short");
+    let stub = Stub::serve(vec![
+        ("GET /chat/capabilities", capabilities(false)),
+        (
+            "GET /chat/runs/r1/events",
+            stream(&[
+                json!({"type": "llm_chunk", "text": "The first half"}),
+                json!({"type": "generation_limit", "source": "llm_direct", "reason": "max_turns_exceeded", "detail": "Response generation stopped: the maximum number of steps (60) was reached."}),
+                json!({"type": "run_status", "status": "completed"}),
+            ]),
+        ),
+    ]);
+    let out = gz_code(
+        &dir,
+        &stub,
+        &["-p", "Build it", "--output-format", "json"],
+        "",
+    );
+    let result = json_out(&out);
+    assert_eq!(out.status.code(), Some(1), "{result}");
+    assert_eq!(result["is_error"], true);
+    assert_eq!(result["subtype"], "error");
+    assert_eq!(result["result"], "The first half");
+    assert!(
+        result["error"]
+            .as_str()
+            .unwrap()
+            .contains("the maximum number of steps (60) was reached"),
+        "{result}"
+    );
+}
+
+#[test]
+fn links_to_what_a_run_created_are_shown() {
+    let dir = workspace("redirect");
+    let stub = Stub::serve(vec![
+        ("GET /chat/capabilities", capabilities(false)),
+        (
+            "GET /chat/runs/r1/events",
+            stream(&[
+                json!({"type": "redirect", "source": "agent", "url": "https://acme.dev.groundzero.cloud/dashboard/7", "entity_type": "dashboard", "entity_id": 7, "entity_name": "Sales"}),
+                json!({"type": "llm_chunk", "text": "Built it."}),
+                json!({"type": "run_status", "status": "completed"}),
+            ]),
+        ),
+    ]);
+    let out = gz_code(&dir, &stub, &["Build a dashboard"], "");
+    let stderr = common::plain(&out.stderr);
+    assert!(out.status.success(), "{stderr}");
+    assert!(
+        stderr.contains("↗ dashboard Sales: https://acme.dev.groundzero.cloud/dashboard/7"),
+        "{stderr}"
+    );
+}

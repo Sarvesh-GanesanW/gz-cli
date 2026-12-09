@@ -1,9 +1,12 @@
 //! Files the user attaches to a turn: `@path` mentions and pasted images.
 //!
-//! Text files and folders are read locally (an explicit mention is the
-//! user's consent) and sent inline with the prompt; images and documents
-//! the chat accepts (pdf, spreadsheets) are uploaded through chat's own
-//! document flow and referenced by id, exactly as the web app attaches them.
+//! Every file type the chat takes as an attachment (pdf, spreadsheets,
+//! csv, images, legacy ETL exports, …) is uploaded through chat's own
+//! document flow and referenced by id, exactly as the web app attaches
+//! them: the server's tools read attachments by document id (the ETL
+//! converter reads nothing else). Other text files and folders are read
+//! locally (an explicit mention is the user's consent) and sent inline
+//! with the prompt.
 
 use anyhow::{bail, Context, Result};
 use ignore::WalkBuilder;
@@ -29,8 +32,72 @@ const SNIFF_BYTES: usize = 8_192;
 
 /// Image types the chat accepts as attachments (gz-chat-eks constants.py).
 pub const IMAGE_EXTENSIONS: &[&str] = &["png", "jpg", "jpeg", "webp", "gif"];
-/// Binary documents the chat indexes; sent as uploads, never inlined.
-const DOCUMENT_EXTENSIONS: &[&str] = &["pdf", "xlsx", "xls"];
+/// Every type the chat takes as an attachment, for a server that doesn't
+/// list them in its capabilities: gz-chat-eks config/constants.py
+/// `CHAT_ATTACHMENT_CONTENT_TYPES`, in its order.
+const BUILT_IN_UPLOAD_EXTENSIONS: &[&str] = &[
+    "pdf", "csv", "xlsx", "xls", "txt", "md", "jpg", "jpeg", "png", "webp", "gif", "xml", "item",
+    "dtsx",
+];
+
+/// Text types the chat indexes as documents that gz still sends inline
+/// (see [`UploadTypes::takes`]).
+const READ_INLINE_EXTENSIONS: &[&str] = &["txt", "md"];
+
+/// The file types to upload rather than inline, by lowercase extension:
+/// the chat server's `attachments.extensions` capability, or
+/// [`BUILT_IN_UPLOAD_EXTENSIONS`] when it doesn't list them.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UploadTypes(Vec<String>);
+
+impl Default for UploadTypes {
+    fn default() -> Self {
+        Self(
+            BUILT_IN_UPLOAD_EXTENSIONS
+                .iter()
+                .map(|ext| ext.to_string())
+                .collect(),
+        )
+    }
+}
+
+impl UploadTypes {
+    /// From a `/chat/capabilities` reply (gz-chat-eks
+    /// api/routes/chat/capabilities.py `attachments.extensions`).
+    pub fn from_capabilities(capabilities: &Value) -> Self {
+        let listed: Vec<String> = capabilities["attachments"]["extensions"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .map(|ext| ext.trim_start_matches('.').to_ascii_lowercase())
+            .filter(|ext| !ext.is_empty())
+            .collect();
+        if listed.is_empty() {
+            return Self::default();
+        }
+        Self(listed)
+    }
+
+    /// Whether a mention of this type is uploaded. Plain text and markdown
+    /// stay inline even though the chat takes them: inline, the model reads
+    /// the whole file at once and it counts as read for edits, where an
+    /// upload is only indexed and searched (gz-chat-eks documents.py).
+    fn takes(&self, extension: &str) -> bool {
+        !READ_INLINE_EXTENSIONS.contains(&extension) && self.0.iter().any(|ext| ext == extension)
+    }
+
+    /// The uploaded types, for messages: `pdf, csv, …`.
+    fn listed(&self) -> String {
+        let uploaded: Vec<&str> = self
+            .0
+            .iter()
+            .map(String::as_str)
+            .filter(|ext| self.takes(ext))
+            .collect();
+        uploaded.join(", ")
+    }
+}
 
 /// What a mentioned path is, deciding how it travels.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -38,6 +105,7 @@ pub enum Kind {
     Directory,
     Text,
     Image,
+    /// A type the chat takes as an attachment: uploaded, never inlined.
     Document,
     /// Binary the chat can't take (zip, docx, executables).
     Unsupported,
@@ -53,9 +121,9 @@ pub fn is_image(path: &Path) -> bool {
     IMAGE_EXTENSIONS.contains(&extension(path).as_str())
 }
 
-/// Classifies an existing path: folders, then known upload types by
-/// extension, then text vs binary by sniffing for NUL bytes.
-pub fn classify(path: &Path) -> Result<Kind> {
+/// Classifies an existing path: folders, then the types the chat takes
+/// as uploads by extension, then text vs binary by sniffing for NUL bytes.
+pub fn classify(path: &Path, uploads: &UploadTypes) -> Result<Kind> {
     if path.is_dir() {
         return Ok(Kind::Directory);
     }
@@ -63,7 +131,7 @@ pub fn classify(path: &Path) -> Result<Kind> {
     if IMAGE_EXTENSIONS.contains(&ext.as_str()) {
         return Ok(Kind::Image);
     }
-    if DOCUMENT_EXTENSIONS.contains(&ext.as_str()) {
+    if uploads.takes(&ext) {
         return Ok(Kind::Document);
     }
     let mut head = vec![0u8; SNIFF_BYTES];
@@ -161,12 +229,14 @@ impl PreparedTurn {
 /// Resolves every mention and pasted image in `text`. Fails (nothing is
 /// sent) on a path that doesn't exist, is outside the folder, is a secret,
 /// or is a binary the chat can't take. A mention of one of `skills` (and
-/// not of a file by that name) asks the model to load that skill.
+/// not of a file by that name) asks the model to load that skill; a file
+/// of one of `uploads`' types is uploaded instead of inlined.
 pub fn prepare(
     sandbox: &Sandbox,
     text: &str,
     images: &[PathBuf],
     skills: &[String],
+    uploads: &UploadTypes,
 ) -> Result<PreparedTurn> {
     // `/skill args` arrives with its request already added: show the
     // arguments and a note, as for an @mention, and ask once at the end.
@@ -196,7 +266,7 @@ pub fn prepare(
             bail!("@{mention} doesn't exist in this folder");
         }
         let shown = sandbox.display(&path);
-        match classify(&path)? {
+        match classify(&path, uploads)? {
             Kind::Directory => {
                 let (block, count) = listing(sandbox, &path)?;
                 if blocks.len() + block.len() > MAX_CONTEXT_BYTES {
@@ -205,7 +275,8 @@ pub fn prepare(
                     ));
                 } else {
                     blocks.push_str(&block);
-                    turn.notes.push(format!("Listed {shown}/ ({count} entries)"));
+                    turn.notes
+                        .push(format!("Listed {shown}/ ({count} entries)"));
                     turn.reads.push(shown);
                 }
             }
@@ -222,7 +293,8 @@ pub fn prepare(
                 turn.uploads.push(path);
             }
             Kind::Unsupported => bail!(
-                "@{mention} is a binary file the chat can't read (it takes text, pdf, xlsx, xls, and png/jpg/webp/gif)"
+                "@{mention} is a binary file the chat can't read (it takes text and {})",
+                uploads.listed()
             ),
         }
     }
@@ -440,7 +512,14 @@ mod tests {
     #[test]
     fn inlines_text_and_lists_folders() {
         let (_dir, sandbox) = workspace("inline");
-        let turn = prepare(&sandbox, "explain @src/math.rs and @src", &[], &[]).unwrap();
+        let turn = prepare(
+            &sandbox,
+            "explain @src/math.rs and @src",
+            &[],
+            &[],
+            &UploadTypes::default(),
+        )
+        .unwrap();
         assert!(turn.prompt.starts_with("explain @src/math.rs and @src\n\n"));
         assert!(turn
             .prompt
@@ -461,7 +540,7 @@ mod tests {
         let (dir, sandbox) = workspace("caps");
         let long: String = (0..2500).map(|i| format!("line {i}\n")).collect();
         std::fs::write(dir.join("big.log"), long).unwrap();
-        let turn = prepare(&sandbox, "@big.log", &[], &[]).unwrap();
+        let turn = prepare(&sandbox, "@big.log", &[], &[], &UploadTypes::default()).unwrap();
         assert_eq!(turn.notes, vec!["Read big.log (first 2000 of 2500 lines)"]);
         assert!(turn.prompt.contains("[… 500 more lines not included]"));
     }
@@ -469,13 +548,20 @@ mod tests {
     #[test]
     fn refuses_secrets_missing_paths_and_unknown_binaries() {
         let (_dir, sandbox) = workspace("refuse");
-        let secret = prepare(&sandbox, "@.env", &[], &[]).unwrap_err();
+        let secret = prepare(&sandbox, "@.env", &[], &[], &UploadTypes::default()).unwrap_err();
         assert!(format!("{secret:#}").contains("blocked"), "{secret:#}");
-        let missing = prepare(&sandbox, "@nope.rs", &[], &[]).unwrap_err();
+        let missing = prepare(&sandbox, "@nope.rs", &[], &[], &UploadTypes::default()).unwrap_err();
         assert!(missing.to_string().contains("doesn't exist"));
-        let binary = prepare(&sandbox, "@blob.bin", &[], &[]).unwrap_err();
+        let binary = prepare(&sandbox, "@blob.bin", &[], &[], &UploadTypes::default()).unwrap_err();
         assert!(binary.to_string().contains("binary"));
-        let outside = prepare(&sandbox, "@../../etc/hosts", &[], &[]).unwrap_err();
+        let outside = prepare(
+            &sandbox,
+            "@../../etc/hosts",
+            &[],
+            &[],
+            &UploadTypes::default(),
+        )
+        .unwrap_err();
         assert!(format!("{outside:#}").contains("outside"), "{outside:#}");
     }
 
@@ -488,13 +574,21 @@ mod tests {
             "what is in @chart.png and [Image #1]",
             &[pasted.clone()],
             &[],
+            &UploadTypes::default(),
         )
         .unwrap();
         assert_eq!(turn.uploads.len(), 2);
         assert_eq!(turn.notes[0], "Attached chart.png");
         assert_eq!(turn.notes[1], "Attached [Image #1] (chart.png)");
         assert_eq!(turn.prompt, turn.display, "images are not inlined");
-        let unused = prepare(&sandbox, "no chip here", &[pasted], &[]).unwrap();
+        let unused = prepare(
+            &sandbox,
+            "no chip here",
+            &[pasted],
+            &[],
+            &UploadTypes::default(),
+        )
+        .unwrap();
         assert!(unused.uploads.is_empty(), "a removed chip isn't uploaded");
     }
 
@@ -503,21 +597,42 @@ mod tests {
         let (dir, sandbox) = workspace("skills");
         std::fs::write(dir.join("notes"), "my notes\n").unwrap();
         let skills = ["pdf-tools".to_string(), "notes".to_string()];
-        let turn = prepare(&sandbox, "fill this form with @pdf-tools", &[], &skills).unwrap();
+        let turn = prepare(
+            &sandbox,
+            "fill this form with @pdf-tools",
+            &[],
+            &skills,
+            &UploadTypes::default(),
+        )
+        .unwrap();
         assert_eq!(turn.notes, vec!["Using skill pdf-tools"]);
         assert!(turn
             .prompt
             .starts_with("fill this form with @pdf-tools\n\n"));
         assert!(turn.prompt.contains("call load_skill") && turn.prompt.contains("`pdf-tools`"));
         assert!(turn.reads.is_empty() && turn.uploads.is_empty());
-        let file = prepare(&sandbox, "read @notes", &[], &skills).unwrap();
+        let file = prepare(
+            &sandbox,
+            "read @notes",
+            &[],
+            &skills,
+            &UploadTypes::default(),
+        )
+        .unwrap();
         assert!(
             file.prompt.contains("my notes"),
             "the file wins: {}",
             file.prompt
         );
         assert!(
-            prepare(&sandbox, "use @pdf-tools", &[], &[]).is_err(),
+            prepare(
+                &sandbox,
+                "use @pdf-tools",
+                &[],
+                &[],
+                &UploadTypes::default()
+            )
+            .is_err(),
             "not offered"
         );
     }
@@ -527,7 +642,7 @@ mod tests {
         let (_dir, sandbox) = workspace("slash-skill");
         let skills = ["foo".to_string()];
         let sent = format!("do it with @foo{}", skill_request(&skills));
-        let turn = prepare(&sandbox, &sent, &[], &skills).unwrap();
+        let turn = prepare(&sandbox, &sent, &[], &skills, &UploadTypes::default()).unwrap();
         assert_eq!(turn.display, "do it with @foo");
         assert_eq!(turn.notes, vec!["Using skill foo"]);
         assert_eq!(turn.prompt, sent, "one request, at the end");
@@ -541,12 +656,65 @@ mod tests {
     #[test]
     fn classifies_by_extension_then_content() {
         let (dir, _sandbox) = workspace("classify");
-        assert_eq!(classify(&dir.join("src")).unwrap(), Kind::Directory);
-        assert_eq!(classify(&dir.join("chart.png")).unwrap(), Kind::Image);
-        assert_eq!(classify(&dir.join("src/math.rs")).unwrap(), Kind::Text);
-        assert_eq!(classify(&dir.join("blob.bin")).unwrap(), Kind::Unsupported);
+        let kind = |name: &str| classify(&dir.join(name), &UploadTypes::default()).unwrap();
+        assert_eq!(kind("src"), Kind::Directory);
+        assert_eq!(kind("chart.png"), Kind::Image);
+        assert_eq!(kind("src/math.rs"), Kind::Text);
+        assert_eq!(kind("blob.bin"), Kind::Unsupported);
         std::fs::write(dir.join("r.pdf"), b"%PDF").unwrap();
-        assert_eq!(classify(&dir.join("r.pdf")).unwrap(), Kind::Document);
+        assert_eq!(kind("r.pdf"), Kind::Document);
+    }
+
+    #[test]
+    fn legacy_etl_exports_and_csvs_are_uploaded_not_pasted() {
+        let (dir, sandbox) = workspace("etl");
+        for name in ["wf_orders.XML", "job.item", "load.dtsx", "rows.csv"] {
+            std::fs::write(dir.join(name), "<POWERMART/>\n").unwrap();
+        }
+        let turn = prepare(
+            &sandbox,
+            "convert @wf_orders.XML @job.item @load.dtsx using @rows.csv",
+            &[],
+            &[],
+            &UploadTypes::default(),
+        )
+        .unwrap();
+        assert_eq!(turn.uploads.len(), 4, "{:?}", turn.notes);
+        assert_eq!(turn.prompt, turn.display, "nothing is pasted");
+        assert!(turn.reads.is_empty());
+        let notes = prepare(
+            &sandbox,
+            "follow @\"notes with space.md\"",
+            &[],
+            &[],
+            &UploadTypes::default(),
+        )
+        .unwrap();
+        assert!(notes.uploads.is_empty(), "markdown stays inline");
+        assert!(notes.prompt.contains("hello"), "{}", notes.prompt);
+    }
+
+    #[test]
+    fn the_servers_list_of_upload_types_wins_over_the_built_in_one() {
+        let (dir, sandbox) = workspace("advertised");
+        std::fs::write(dir.join("flow.json"), "{}\n").unwrap();
+        std::fs::write(dir.join("rows.csv"), "a,b\n").unwrap();
+        let advertised = UploadTypes::from_capabilities(&json!({
+            "attachments": {"extensions": ["pdf", "JSON"], "maxFileBytes": 52428800}
+        }));
+        let turn = prepare(&sandbox, "@flow.json @rows.csv", &[], &[], &advertised).unwrap();
+        let uploaded: Vec<_> = turn.uploads.iter().filter_map(|p| p.file_name()).collect();
+        assert_eq!(uploaded, ["flow.json"]);
+        assert!(
+            turn.prompt.contains("<file path=\"rows.csv\">"),
+            "{}",
+            turn.prompt
+        );
+        assert_eq!(
+            UploadTypes::from_capabilities(&json!({"features": {}})),
+            UploadTypes::default(),
+            "an older server gets the built-in list"
+        );
     }
 
     #[test]

@@ -292,6 +292,8 @@ mod tests {
             "run",
             "offset",
             "snapshot",
+            // A lineage asset: the lineage API looks assets up by id only.
+            "asset",
         ];
         let tree = command_tree();
         let mut missing = Vec::new();

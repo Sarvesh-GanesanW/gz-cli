@@ -732,6 +732,7 @@ pub fn remember_subagent_settings(profile: &str, settings: &SubagentSettings) ->
 fn use_subagent_features(session: &mut Session, catalog: &Catalog) {
     session.set_subagent_settings_supported(catalog.subagent_settings.is_some());
     session.set_local_context(catalog.local_context);
+    session.set_upload_types(catalog.upload_types.clone());
     let mut settings = session.subagent_settings().clone();
     if let Some(note) = settings.drop_unavailable(catalog) {
         crate::output::warn(&note);

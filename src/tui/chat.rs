@@ -402,8 +402,9 @@ pub fn parse_transcript(value: &Value) -> Vec<ChatMessage> {
         .collect()
 }
 
-/// Maps one SSE event from `/chat/runs/{id}/events` to what the TUI does.
-pub fn interpret(event: &Event) -> Signal {
+/// Maps one SSE event from `/chat/runs/{id}/events` to what the TUI does;
+/// `web_origin` (the site's web address) completes links sent as paths.
+pub fn interpret(event: &Event, web_origin: Option<&str>) -> Signal {
     if event.is_done() {
         return Signal::Done;
     }
@@ -435,6 +436,16 @@ pub fn interpret(event: &Event) -> Signal {
         "tool_error" => ChatUpdate::Notice(format!("⚠ tool failed: {}", text_of(&data))),
         "warning" | "system_warning" => ChatUpdate::Notice(format!("⚠ {}", text_of(&data))),
         "interrupt" | "client_tool_request" => ChatUpdate::Paused(data),
+        // The run still ends `completed`; the reply above it is incomplete.
+        "generation_limit" | "redirect" => match crate::cmd::stream::RunEvent::parse(event) {
+            crate::cmd::stream::RunEvent::GenerationLimit(why) => {
+                ChatUpdate::Notice(format!("⚠ {}", crate::cmd::stream::cut_short_message(&why)))
+            }
+            crate::cmd::stream::RunEvent::Redirect(redirect) => {
+                ChatUpdate::Notice(redirect.line(web_origin))
+            }
+            _ => return Signal::Ignore,
+        },
         "error" | "failed" => ChatUpdate::Failed(text_of(&data)),
         "stopped" | "cancelled" => ChatUpdate::Finished {
             status: Some("cancelled".to_string()),
@@ -604,7 +615,7 @@ mod tests {
         let started = event(
             r#"{"type":"subagent_started","subagentId":"sa_1","name":"Check logs","profile":"data_engineer"}"#,
         );
-        let Signal::Update(update) = interpret(&started) else {
+        let Signal::Update(update) = interpret(&started, None) else {
             panic!("not an update");
         };
         view.apply(update);
@@ -612,7 +623,7 @@ mod tests {
         let finished = event(
             r#"{"type":"subagent_finished","subagentId":"sa_1","status":"completed","summary":"ok","durationMs":12000}"#,
         );
-        let Signal::Update(update) = interpret(&finished) else {
+        let Signal::Update(update) = interpret(&finished, None) else {
             panic!("not an update");
         };
         view.apply(update);
@@ -639,26 +650,56 @@ mod tests {
 
     #[test]
     fn interprets_stream_events() {
-        assert_eq!(interpret(&event("[DONE]")), Signal::Done);
+        assert_eq!(interpret(&event("[DONE]"), None), Signal::Done);
         assert_eq!(
-            interpret(&event(r#"{"type":"reconnect"}"#)),
+            interpret(&event(r#"{"type":"reconnect"}"#), None),
             Signal::Reconnect
         );
         assert_eq!(
-            interpret(&event(r#"{"type":"llm_chunk","text":"hi"}"#)),
+            interpret(&event(r#"{"type":"llm_chunk","text":"hi"}"#), None),
             Signal::Update(ChatUpdate::Text("hi".into()))
         );
         assert!(matches!(
-            interpret(&event(r#"{"type":"run_status","status":"interrupted"}"#)),
+            interpret(
+                &event(r#"{"type":"run_status","status":"interrupted"}"#),
+                None
+            ),
             Signal::Update(ChatUpdate::Paused(_))
         ));
         assert_eq!(
-            interpret(&event(r#"{"type":"run_status","status":"completed"}"#)),
+            interpret(
+                &event(r#"{"type":"run_status","status":"completed"}"#),
+                None
+            ),
             Signal::Ignore
         );
         assert_eq!(
-            interpret(&event(r#"{"type":"error","detail":"nope"}"#)),
+            interpret(&event(r#"{"type":"error","detail":"nope"}"#), None),
             Signal::Update(ChatUpdate::Failed("nope".into()))
+        );
+    }
+
+    #[test]
+    fn cut_short_answers_and_links_are_shown() {
+        assert_eq!(
+            interpret(
+                &event(r#"{"type":"generation_limit","reason":"stream_timeout","detail":"Response generation stopped: the model stopped responding."}"#),
+                None
+            ),
+            Signal::Update(ChatUpdate::Notice(
+                "⚠ the answer is incomplete. Response generation stopped: the model stopped responding.".into()
+            ))
+        );
+        assert_eq!(
+            interpret(
+                &event(
+                    r#"{"type":"redirect","url":"/notebooks/3","entity_type":"notebook","entity_name":"Churn"}"#
+                ),
+                Some("https://acme.dev.groundzero.cloud")
+            ),
+            Signal::Update(ChatUpdate::Notice(
+                "↗ notebook Churn: https://acme.dev.groundzero.cloud/notebooks/3".into()
+            ))
         );
     }
 

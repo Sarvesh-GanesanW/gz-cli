@@ -2940,6 +2940,11 @@ pub enum AgentsAction {
         on_conflict: String,
         #[arg(long, help = "Install under this name")]
         name: Option<String>,
+        #[arg(
+            long,
+            help = "Install an agent whose sub-agents or team members live on its source site without them"
+        )]
+        accept_delegation_removal: bool,
     },
     #[command(about = "Governance checks of a run")]
     RunGovernance { id: String, run: String },
@@ -2988,6 +2993,19 @@ pub enum ChatAction {
     List {
         #[arg(long, help = "Match titles and messages")]
         search: Option<String>,
+        #[arg(
+            long,
+            value_parser = CONVERSATION_ENTITY_TYPES,
+            requires = "entity_id",
+            help = "Only the assistant chats of one page: the kind of thing it shows"
+        )]
+        entity_type: Option<String>,
+        #[arg(
+            long,
+            requires = "entity_type",
+            help = "Id of that job, dataset, query or notebook"
+        )]
+        entity_id: Option<String>,
     },
     #[command(about = "Show a conversation", alias = "conversation")]
     Show { id: String },
@@ -3075,17 +3093,35 @@ pub enum ChatAction {
     },
     #[command(about = "Improve a prompt before sending it")]
     Enhance { prompt: String },
-    #[command(about = "Analyse logs with chat")]
+    #[command(about = "Diagnose ETL job logs with chat and stream the answer")]
     AnalyseLogs {
-        #[command(flatten)]
-        body: BodyArgs,
+        #[arg(
+            long,
+            value_name = "TEXT|@FILE|@-",
+            help = "The job logs (or @file, @- for stdin)"
+        )]
+        logs: Option<String>,
+        #[arg(
+            long,
+            value_name = "JSON|@FILE|@-",
+            help = "More of the request: connectorType, connectorMethod, jobCode, jobConfig, jobMetadata (or logs)"
+        )]
+        data: Option<String>,
     },
-    #[command(about = "Data lineage insight")]
+    #[command(about = "AI insight on a data asset's lineage, as the lineage page shows")]
     Lineage {
-        #[command(flatten)]
-        body: BodyArgs,
+        #[arg(
+            help = "Lineage asset id, as in the lineage page's address",
+            value_parser = clap::value_parser!(u64).range(1..)
+        )]
+        asset: u64,
     },
 }
+
+/// Page kinds a scoped assistant chat can belong to (gz-chat-eks
+/// infrastructure/conversation_scope.py `ConversationScopeType`).
+pub const CONVERSATION_ENTITY_TYPES: [&str; 4] =
+    ["etlJob", "dataset", "lakehouseQuery", "notebook"];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
 pub enum GrantScope {

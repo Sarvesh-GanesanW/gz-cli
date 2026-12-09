@@ -340,7 +340,13 @@ impl UiState {
             let turn = self.with_shell_context(shown_as_typed(PreparedTurn::plain(text)));
             return Some(self.with_rewind_context(turn));
         };
-        match attachments::prepare(sandbox, text, &self.images, &self.skill_names) {
+        // Until the model list loads, gz's own list of upload types.
+        let built_in = attachments::UploadTypes::default();
+        let uploads = self
+            .catalog
+            .as_ref()
+            .map_or(&built_in, |catalog| &catalog.upload_types);
+        match attachments::prepare(sandbox, text, &self.images, &self.skill_names, uploads) {
             Ok(turn) => {
                 let turn = shown_as_typed(turn);
                 if self.queue.is_empty() {

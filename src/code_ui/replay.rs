@@ -995,7 +995,9 @@ mod tests {
         std::fs::create_dir_all(dir.join("src")).unwrap();
         std::fs::write(dir.join("src/a.py"), "def f():\n    return 1\n").unwrap();
         let typed = "explain @src/a.py and @src";
-        let turn = crate::assistant::attachments::prepare(&sandbox, typed, &[], &[]).unwrap();
+        let turn =
+            crate::assistant::attachments::prepare(&sandbox, typed, &[], &[], &Default::default())
+                .unwrap();
         assert_ne!(turn.prompt, typed, "the prompt carries the blocks");
         assert_eq!(
             user_items(&turn.prompt),

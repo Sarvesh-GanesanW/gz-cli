@@ -228,6 +228,9 @@ pub struct Catalog {
     /// What the server takes for team skills; `None` when it has none
     /// (`features.teamSkills`).
     pub team_skills: Option<crate::skills::team::TeamLimits>,
+    /// The file types a mention uploads instead of inlining
+    /// (`attachments.extensions`, or gz's built-in list).
+    pub upload_types: crate::assistant::attachments::UploadTypes,
 }
 
 /// One subagent profile from `/chat/capabilities` `subagentProfiles`.
@@ -423,6 +426,7 @@ pub async fn load(http: &ApiClient) -> Result<Catalog> {
         subagent_settings: subagent_settings::limits_from(&capabilities),
         local_context: crate::assistant::local_context::limits_from(&capabilities),
         team_skills: crate::skills::team::limits_from(&capabilities),
+        upload_types: crate::assistant::attachments::UploadTypes::from_capabilities(&capabilities),
     })
 }
 
@@ -454,6 +458,7 @@ mod tests {
             subagent_settings: None,
             local_context: None,
             team_skills: None,
+            upload_types: Default::default(),
         }
     }
 

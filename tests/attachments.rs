@@ -123,6 +123,48 @@ fn mentions_inline_text_and_upload_images_as_documents() {
 }
 
 #[test]
+fn legacy_etl_exports_and_csvs_are_uploaded_not_pasted() {
+    let dir = std::env::temp_dir().join(format!("gz-attach-etl-{}", std::process::id()));
+    std::fs::create_dir_all(dir.join("ws")).unwrap();
+    std::fs::write(dir.join("ws/load.dtsx"), "<DTS:Executable/>\n").unwrap();
+    std::fs::write(dir.join("ws/rows.csv"), "id,name\n1,a\n").unwrap();
+    let (base, log) = stub_server();
+
+    let out = Command::new(env!("CARGO_BIN_EXE_gz"))
+        .current_dir(dir.join("ws"))
+        .env("XDG_CONFIG_HOME", dir.join("config"))
+        .env("GZ_PROFILE", "attach-test")
+        .env("GZ_HOST", &base)
+        .env("GZ_TOKEN", "stub-token")
+        .env("GZ_SITE", "acme")
+        .stdin(std::process::Stdio::null())
+        .args(["code", "Convert @load.dtsx and check @rows.csv"])
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{stderr}");
+    assert!(stderr.contains("Attached load.dtsx"), "{stderr}");
+    assert!(stderr.contains("Attached rows.csv"), "{stderr}");
+    let log = log.lock().unwrap();
+    let presigned: Vec<&str> = log
+        .iter()
+        .filter(|r| r.target.starts_with("/chat/upload/presigned-url"))
+        .map(|r| r.target.as_str())
+        .collect();
+    assert_eq!(presigned.len(), 2, "{presigned:?}");
+    assert!(presigned[0].contains("filename=load.dtsx"));
+    assert!(presigned[1].contains("filename=rows.csv"));
+    let run = &log
+        .iter()
+        .find(|r| r.method == "POST" && r.target == "/chat/runs")
+        .unwrap()
+        .body;
+    assert_eq!(run["docIds"], serde_json::json!(["doc-1", "doc-1"]));
+    let prompt = run["userInput"].as_str().unwrap();
+    assert!(!prompt.contains("<file"), "nothing is pasted: {prompt}");
+}
+
+#[test]
 fn an_unknown_mention_fails_before_anything_is_sent() {
     let dir = std::env::temp_dir().join(format!("gz-attach-missing-{}", std::process::id()));
     std::fs::create_dir_all(dir.join("ws")).unwrap();

@@ -15,6 +15,7 @@ pub mod apps;
 pub mod audit;
 pub mod auth;
 pub mod bug_report;
+pub mod chat_continue;
 pub mod civil;
 pub mod code;
 pub mod code_headless;
@@ -353,7 +354,15 @@ pub fn parse_query(items: &[String]) -> Result<Vec<(String, String)>> {
     Ok(out)
 }
 
+/// A text argument: `@path` reads that file, `@-` reads stdin, anything
+/// else is the text itself.
 pub fn read_text_arg(raw: &str) -> Result<String> {
+    if raw == "@-" {
+        let mut text = String::new();
+        std::io::Read::read_to_string(&mut std::io::stdin(), &mut text)
+            .context("cannot read stdin")?;
+        return Ok(text);
+    }
     if let Some(path) = raw.strip_prefix('@') {
         return std::fs::read_to_string(path).with_context(|| format!("cannot read {path}"));
     }

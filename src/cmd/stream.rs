@@ -245,6 +245,83 @@ impl ServerToolResult {
     }
 }
 
+/// A `redirect` event (gz-chat-eks agent/agent_factory.py, forwarded by
+/// agent/generate.py): a link to something the run created (a dataset,
+/// job, notebook, dashboard, …) or to a file it generated.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Redirect {
+    /// `entity_type` in words, e.g. `dashboard` or `generated file`.
+    pub kind: String,
+    /// `entity_name`, else `entity_id`, when the server sent either.
+    pub name: Option<String>,
+    /// An absolute URL, or a web-app path when the server could not tell
+    /// its own web address.
+    pub url: String,
+}
+
+impl Redirect {
+    fn from_event(data: &Value) -> Option<Self> {
+        let url = data["url"]
+            .as_str()
+            .map(str::trim)
+            .filter(|u| !u.is_empty())?;
+        let name = match (&data["entity_name"], &data["entity_id"]) {
+            (Value::String(name), _) if !name.is_empty() => Some(name.clone()),
+            (_, Value::String(id)) if !id.is_empty() => Some(id.clone()),
+            (_, Value::Number(id)) => Some(id.to_string()),
+            _ => None,
+        };
+        Some(Self {
+            kind: data["entity_type"]
+                .as_str()
+                .unwrap_or("page")
+                .replace('_', " "),
+            name,
+            url: url.to_string(),
+        })
+    }
+
+    /// The link to open: a web-app path is joined to `web_origin` (the
+    /// site's web address, [`crate::config::Resolved::web_url`]) when known.
+    pub fn link(&self, web_origin: Option<&str>) -> String {
+        match web_origin {
+            Some(origin) if self.url.starts_with('/') && !self.url.starts_with("//") => {
+                format!("{}{}", origin.trim_end_matches('/'), self.url)
+            }
+            _ => self.url.clone(),
+        }
+    }
+
+    /// One line for the user: `↗ dashboard Sales: https://…`.
+    pub fn line(&self, web_origin: Option<&str>) -> String {
+        let what = match &self.name {
+            Some(name) => format!("{} {name}", self.kind),
+            None => self.kind.clone(),
+        };
+        format!("↗ {what}: {}", self.link(web_origin))
+    }
+}
+
+/// Why the server stopped writing an answer before it was finished, from
+/// a `generation_limit` event (gz-chat-eks agent/agent_factory.py: the step
+/// limit, the total time limit, or a model that stopped responding).
+fn generation_limit(data: &Value) -> String {
+    match data["detail"].as_str().filter(|detail| !detail.is_empty()) {
+        Some(detail) => detail.to_string(),
+        None => format!(
+            "Response generation stopped: {}.",
+            data["reason"]
+                .as_str()
+                .unwrap_or("a server limit was reached")
+        ),
+    }
+}
+
+/// What to tell the user when the server cut an answer short.
+pub fn cut_short_message(why: &str) -> String {
+    format!("the answer is incomplete. {why}")
+}
+
 /// One run event, decoded.
 #[derive(Debug, Clone, PartialEq)]
 pub enum RunEvent {
@@ -283,6 +360,11 @@ pub enum RunEvent {
     SteerApplied(crate::assistant::steering::SentNote),
     /// The run ended before reading these notes; they go out as messages.
     SteerUnapplied(Vec<String>),
+    /// The server cut the answer short (the text says why). The run still
+    /// ends `completed`, so callers must not report it as finished.
+    GenerationLimit(String),
+    /// A link to something the run created or to a file it generated.
+    Redirect(Redirect),
     Cancelled,
     Reconnect,
     Done,
@@ -341,6 +423,8 @@ impl RunEvent {
                     .collect(),
             ),
             "reconnect" => Self::Reconnect,
+            "generation_limit" => Self::GenerationLimit(generation_limit(&data)),
+            "redirect" => Redirect::from_event(&data).map_or(Self::Other, Self::Redirect),
             "response_metrics" => Self::Usage(Usage::from_event(&data)),
             "llm_metrics" => step_tokens(&data["metrics"]).map_or(Self::Other, Self::StepUsage),
             "context_usage" => ContextUsage::from_event(&data).map_or(Self::Other, Self::Context),
@@ -570,12 +654,14 @@ pub struct Outcome {
     pub interrupt: Option<Value>,
     /// The subagent that raised `interrupt`, by name, when one did.
     pub asked_by: Option<String>,
+    /// Why the server cut the answer short, when it did.
+    pub cut_short: Option<String>,
 }
 
 /// Prints a run as it streams (text to stdout, tool notes to stderr; NDJSON
 /// in `-o json`).
 pub async fn follow(rt: &Runtime, service: &str, events_path: &str) -> Result<Outcome> {
-    let mut printer = Printer::new(rt.format);
+    let mut printer = Printer::new(rt.format).with_web_origin(rt.http.resolved().web_url());
     let mut last_id = None;
     read_run(
         &rt.http,
@@ -588,6 +674,46 @@ pub async fn follow(rt: &Runtime, service: &str, events_path: &str) -> Result<Ou
     printer.finish();
     Ok(printer.outcome)
 }
+
+/// Like [`follow`], for routes whose reply to a POST is itself the event
+/// stream (`/chat/analyse-logs`): there is no run id, so nothing to
+/// reconnect to. Besides the run events, such a stream ends with
+/// `{"type":"completed"}` or `{"type":"stopped"}` when no answer was
+/// finished (gz-chat-eks api/routes/log_analysis.py).
+pub async fn follow_reply(rt: &Runtime, service: &str, path: &str, body: Value) -> Result<Outcome> {
+    let mut printer = Printer::new(rt.format).with_web_origin(rt.http.resolved().web_url());
+    let response = rt
+        .http
+        .stream(service, Method::POST, path, &[], Some(body))
+        .await?;
+    let mut last_id = None;
+    let read = sse::read_watched(response, &mut last_id, Some(STALL), |event| {
+        let parsed = match RunEvent::parse(event) {
+            RunEvent::Done => return Ok(Flow::Stop),
+            RunEvent::Cancelled => RunEvent::Status(STOPPED_REPLY.to_string()),
+            RunEvent::Other
+                if event_type(event, &event.json().unwrap_or_default()) == "completed" =>
+            {
+                RunEvent::Status("completed".to_string())
+            }
+            parsed => parsed,
+        };
+        printer.handle(event, parsed)
+    })
+    .await;
+    printer.finish();
+    match read {
+        Ok(_) => Ok(printer.outcome),
+        Err(err) => match err.downcast::<sse::Broken>() {
+            Ok(broken) => anyhow::bail!("the reply stream broke before it ended: {broken}"),
+            Err(err) => Err(err),
+        },
+    }
+}
+
+/// The status [`follow_reply`] records for a reply the server stopped
+/// before an answer was finished.
+pub const STOPPED_REPLY: &str = "stopped";
 
 fn event_type(event: &Event, data: &Value) -> String {
     data["type"]
@@ -610,6 +736,8 @@ struct Printer {
     mid_line: bool,
     outcome: Outcome,
     subagents: subagents::Board,
+    /// The site's web address, for links the server sent as paths.
+    web_origin: Option<String>,
 }
 
 impl Printer {
@@ -619,7 +747,13 @@ impl Printer {
             mid_line: false,
             outcome: Outcome::default(),
             subagents: subagents::Board::default(),
+            web_origin: None,
         }
+    }
+
+    fn with_web_origin(mut self, web_origin: Option<String>) -> Self {
+        self.web_origin = web_origin;
+        self
     }
 
     fn handle(&mut self, event: &Event, parsed: RunEvent) -> Result<Flow> {
@@ -646,6 +780,14 @@ impl Printer {
                 self.outcome.interrupt = Some(data)
             }
             RunEvent::Subagent(event) => self.subagent(&event),
+            RunEvent::Redirect(redirect) => {
+                let line = redirect.line(self.web_origin.as_deref());
+                self.link(&line);
+            }
+            RunEvent::GenerationLimit(why) => {
+                self.note(&format!("⚠ {why}"));
+                self.outcome.cut_short = Some(why);
+            }
             RunEvent::Error(why) => self.outcome.error = Some(why),
             RunEvent::Cancelled => self.outcome.status = Some("cancelled".to_string()),
             RunEvent::Status(status) => {
@@ -716,11 +858,24 @@ impl Printer {
         if self.format != OutputFormat::Table {
             return;
         }
+        self.end_line();
+        eprintln!("{}", note.dimmed());
+    }
+
+    /// A link the user may want to open, so not dimmed like other notes.
+    fn link(&mut self, line: &str) {
+        if self.format != OutputFormat::Table {
+            return;
+        }
+        self.end_line();
+        eprintln!("{line}");
+    }
+
+    fn end_line(&mut self) {
         if self.mid_line {
             println!();
             self.mid_line = false;
         }
-        eprintln!("{}", note.dimmed());
     }
 
     fn finish(&mut self) {
@@ -921,6 +1076,73 @@ mod tests {
         assert_eq!(
             failure_reason("failed", None).unwrap(),
             "the run ended with status failed"
+        );
+    }
+
+    #[test]
+    fn a_generation_limit_is_recorded_as_cut_short() {
+        // Shape from gz-chat-eks agent/agent_factory.py.
+        let data = r#"{"type":"generation_limit","source":"llm_direct","reason":"max_turns_exceeded","detail":"Response generation stopped: the maximum number of steps (60) was reached."}"#;
+        assert_eq!(
+            RunEvent::parse(&event(data)),
+            RunEvent::GenerationLimit(
+                "Response generation stopped: the maximum number of steps (60) was reached.".into()
+            )
+        );
+        let bare = RunEvent::parse(&event(
+            r#"{"type":"generation_limit","reason":"total_timeout"}"#,
+        ));
+        assert_eq!(
+            bare,
+            RunEvent::GenerationLimit("Response generation stopped: total_timeout.".into())
+        );
+        let mut p = Printer::new(OutputFormat::Yaml);
+        handle(&mut p, data);
+        handle(&mut p, r#"{"type":"run_status","status":"completed"}"#);
+        assert!(p
+            .outcome
+            .cut_short
+            .unwrap()
+            .contains("maximum number of steps"));
+    }
+
+    #[test]
+    fn redirects_become_links() {
+        // Shapes from gz-chat-eks agent/agent_factory.py and
+        // tools/file_generation.py.
+        let dashboard = RunEvent::parse(&event(
+            r#"{"type":"redirect","source":"agent","url":"https://acme.dev.groundzero.cloud/dashboard/7","entity_type":"dashboard","entity_id":7,"entity_name":"Sales"}"#,
+        ));
+        let RunEvent::Redirect(dashboard) = dashboard else {
+            panic!("not a redirect: {dashboard:?}");
+        };
+        assert_eq!(
+            dashboard.line(Some("https://other")),
+            "↗ dashboard Sales: https://acme.dev.groundzero.cloud/dashboard/7"
+        );
+        let RunEvent::Redirect(path) = RunEvent::parse(&event(
+            r#"{"type":"redirect","url":"/notebooks/3","entity_type":"notebook","entity_id":3}"#,
+        )) else {
+            panic!("not a redirect");
+        };
+        assert_eq!(
+            path.line(Some("https://acme.dev.groundzero.cloud/")),
+            "↗ notebook 3: https://acme.dev.groundzero.cloud/notebooks/3"
+        );
+        assert_eq!(path.link(None), "/notebooks/3");
+        let RunEvent::Redirect(file) = RunEvent::parse(&event(
+            r#"{"type":"redirect","url":"https://s3/x.pdf?sig=1","entity_type":"generated_file","entity_id":"x.pdf","entity_name":"x.pdf","file":{"fileName":"x.pdf"}}"#,
+        )) else {
+            panic!("not a redirect");
+        };
+        assert_eq!(
+            file.line(None),
+            "↗ generated file x.pdf: https://s3/x.pdf?sig=1"
+        );
+        assert_eq!(
+            RunEvent::parse(&event(r#"{"type":"redirect","entity_type":"dashboard"}"#)),
+            RunEvent::Other,
+            "no URL, nothing to show"
         );
     }
 

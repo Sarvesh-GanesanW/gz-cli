@@ -316,6 +316,13 @@ async fn stream_chat(
             update,
         });
     };
+    let mut body = req.body();
+    // A follow-up keeps the chat's model and files, as the web app does.
+    if req.title.is_none() {
+        let fields =
+            crate::cmd::chat_continue::continued_fields(client, &req.conversation_id).await?;
+        crate::cmd::chat_continue::apply(&mut body, fields);
+    }
     let mut headers = vec![("X-Request-ID", new_uuid())];
     if let Some(refresh) = client.refresh_token().await {
         headers.push(("X-Refresh-Token", refresh));
@@ -326,10 +333,11 @@ async fn stream_chat(
             Method::POST,
             "/chat/runs",
             &[],
-            Some(req.body()),
+            Some(body),
             &headers,
         )
         .await?;
+    let web_origin = client.resolved().web_url();
     let run_id = run["runId"]
         .as_str()
         .context("chat did not return a run id")?
@@ -350,7 +358,7 @@ async fn stream_chat(
         let mut reconnect = false;
         let mut ended = false;
         last_id = sse::read(response, last_id, |event| {
-            Ok(match chat::interpret(event) {
+            Ok(match chat::interpret(event, web_origin.as_deref()) {
                 Signal::Update(update) => {
                     let stop = matches!(update, ChatUpdate::Failed(_) | ChatUpdate::Paused(_));
                     ended |= stop;
@@ -410,5 +418,58 @@ mod tests {
         assert_eq!((id, target), (7, FetchTarget::Background));
         assert_eq!(result.unwrap()["wrapped"]["ok"], 1);
         assert!(server.await.unwrap()[0].starts_with("GET /probe HTTP/1.1"));
+    }
+
+    #[tokio::test]
+    async fn a_follow_up_keeps_the_chats_model_and_files_and_shows_cut_short_answers() {
+        let events = concat!(
+            "id: 1\ndata: {\"type\":\"llm_chunk\",\"text\":\"Part\"}\n\n",
+            "id: 2\ndata: {\"type\":\"generation_limit\",\"reason\":\"total_timeout\",\"detail\":\"Response generation stopped: maximum time limit (900s) reached.\"}\n\n",
+            "id: 3\ndata: {\"type\":\"run_status\",\"status\":\"completed\"}\n\n",
+            "data: [DONE]\n\n",
+        );
+        let (base, server) = test_stub::serve(vec![
+            test_stub::Reply::json(
+                r#"{"conversationId":"c1","modelProvider":"GZ","groundzeroMode":"opus","reasoningEffort":"high","documentIds":["d1"],"messages":[]}"#,
+            ),
+            test_stub::Reply::json(r#"{"runId":"r1"}"#),
+            test_stub::Reply {
+                status: 200,
+                content_type: "text/event-stream",
+                body: events.as_bytes().to_vec(),
+            },
+        ])
+        .await;
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let request = RunRequest {
+            tag: 1,
+            conversation_id: "c1".into(),
+            prompt: "and now?".into(),
+            title: None,
+        };
+        stream_chat(&test_stub::client(&base), &request, &tx)
+            .await
+            .unwrap();
+        let seen = server.await.unwrap();
+        assert!(
+            seen[0].starts_with("GET /chat/conversations/c1 "),
+            "{}",
+            seen[0]
+        );
+        let body: Value = serde_json::from_str(seen[1].split_once("\r\n\r\n").unwrap().1).unwrap();
+        assert_eq!(body["groundzeroMode"], "opus");
+        assert_eq!(body["reasoningEffort"], "high");
+        assert_eq!(body["docIds"], serde_json::json!(["d1"]));
+        assert_eq!(body["useRag"], true);
+        let mut notices = Vec::new();
+        while let Ok(Inbound::Chat { update, .. }) = rx.try_recv() {
+            if let ChatUpdate::Notice(text) = update {
+                notices.push(text);
+            }
+        }
+        assert_eq!(
+            notices,
+            ["⚠ the answer is incomplete. Response generation stopped: maximum time limit (900s) reached."]
+        );
     }
 }
