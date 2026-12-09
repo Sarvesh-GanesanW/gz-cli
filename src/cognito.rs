@@ -119,6 +119,11 @@ fn cognito_error(value: &Value) -> String {
         "PasswordResetRequiredException" => {
             "password reset required; reset it in the web app first".to_string()
         }
+        // The site was rebuilt with a new user pool or app client, so the
+        // settings gz saved at login point at one that no longer exists.
+        "ResourceNotFoundException" => {
+            "this site's sign-in settings changed since you signed in; run `gz auth login` to load the new ones".to_string()
+        }
         _ => format!("{kind}: {message}"),
     }
 }
@@ -423,6 +428,15 @@ fn civil_from_days(days: i64) -> (i64, i64, i64) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_replaced_app_client_asks_to_sign_in_again() {
+        let reply = serde_json::json!({
+            "__type": "ResourceNotFoundException",
+            "message": "User pool client 1qbd43 does not exist."
+        });
+        assert!(cognito_error(&reply).contains("run `gz auth login`"));
+    }
 
     #[test]
     fn formats_timestamps_like_cognito() {

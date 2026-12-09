@@ -1090,7 +1090,7 @@ fn appended_instructions_beyond_the_servers_limits_are_refused() {
 
 #[test]
 fn a_relative_add_dir_is_read_from_where_gz_started() {
-    let dir = workspace("worktree-add-dir");
+    let dir = workspace("worktree-relative-add-dir");
     let ws = dir.join("ws");
     std::fs::create_dir_all(dir.join("other")).unwrap();
     git(&ws, &["init", "-q", "-b", "main"]);

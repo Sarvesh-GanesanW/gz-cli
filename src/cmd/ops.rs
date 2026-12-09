@@ -63,6 +63,7 @@ pub async fn doctor(rt: &Runtime, offline: bool) -> Result<()> {
     ));
 
     let probes = probe_services(rt, offline).await;
+    hints.extend(stale_gateway_hint(&probes));
     let auth_check = match &token {
         _ if offline => "not checked (--offline)".to_string(),
         Some(_) => rt
@@ -196,6 +197,19 @@ impl Probe {
 }
 
 const NOT_PROBED: &str = "not probed";
+const HOST_NOT_FOUND: &str = "host not found";
+
+/// Gateway URLs saved at login stop resolving when the site is rebuilt with
+/// new API gateways; signing in again loads the current ones.
+fn stale_gateway_hint(probes: &[Probe]) -> Option<String> {
+    let stale = probes
+        .iter()
+        .filter(|probe| probe.source == "discovered")
+        .any(|probe| matches!(&probe.outcome, Err(err) if err == HOST_NOT_FOUND));
+    stale.then(|| {
+        "some API addresses saved at sign-in no longer exist (the site was rebuilt); run `gz auth login` to load the current ones".to_string()
+    })
+}
 
 fn url_source(resolved: &config::Resolved, service: &str) -> &'static str {
     if resolved.profile.services.contains_key(service) {
@@ -247,7 +261,7 @@ async fn probe_services(rt: &Runtime, offline: bool) -> Vec<Probe> {
 fn short_network_error(err: &anyhow::Error) -> String {
     let text = format!("{err:#}").to_lowercase();
     if text.contains("dns") {
-        "host not found".to_string()
+        HOST_NOT_FOUND.to_string()
     } else if text.contains("timed out") {
         "timed out".to_string()
     } else {
@@ -644,6 +658,35 @@ async fn compute(rt: &Runtime, action: Option<&ComputeAction>) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn probe(source: &'static str, outcome: std::result::Result<(u16, u128), String>) -> Probe {
+        Probe {
+            service: "datasets",
+            base_url: Some("https://gone.example/stage".to_string()),
+            source,
+            outcome,
+        }
+    }
+
+    #[test]
+    fn a_vanished_saved_gateway_asks_to_sign_in_again() {
+        let probes = [
+            probe("derived", Ok((200, 5))),
+            probe("discovered", Err(HOST_NOT_FOUND.to_string())),
+        ];
+        assert!(stale_gateway_hint(&probes)
+            .unwrap()
+            .contains("gz auth login"));
+    }
+
+    #[test]
+    fn a_slow_or_overridden_gateway_is_not_called_stale() {
+        let probes = [
+            probe("discovered", Err("timed out".to_string())),
+            probe("override", Err(HOST_NOT_FOUND.to_string())),
+        ];
+        assert!(stale_gateway_hint(&probes).is_none());
+    }
 
     #[test]
     fn flags_plaintext_hosts_once() {

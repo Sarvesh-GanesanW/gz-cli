@@ -1,7 +1,8 @@
-//! Reads the settings the Groundzero web app ships in its JavaScript bundle
-//! (its Amplify `aws-exports`): the Cognito pool and the API gateway for each
-//! backend. gz uses the exact same values, so no per-environment setup is
-//! needed — dev, stage and prod all work from the site URL alone.
+//! Reads the settings the Groundzero web app ships in its JavaScript bundle:
+//! the Cognito pool and the API gateway for each backend. gz uses the exact
+//! same values, so no per-environment setup is needed — every site works from
+//! its URL alone. Sites built with Amplify Gen1 ship `aws-exports`; sites built
+//! with Gen2 ship `amplify_outputs` (embedded as JSON).
 
 use anyhow::{bail, Context, Result};
 use std::collections::HashMap;
@@ -15,13 +16,18 @@ pub struct WebConfig {
     pub gateways: HashMap<String, String>,
 }
 
-/// Web app API names that differ from gz's service keys.
+/// Web app API names that differ from gz's service keys. Gen2 renamed some
+/// Gen1 APIs (the web app's own alias table is `src/utils/amplifyRestApi.js`);
+/// both spellings map to the same key, so commands work on either kind of site.
 fn service_key(api_name: &str) -> String {
-    match api_name {
-        "dataSource" => "data".to_string(),
-        "etlProjects" => "etlprojects".to_string(),
-        other => other.to_ascii_lowercase(),
-    }
+    let key = match api_name {
+        "dataSource" => "data",
+        "etlProjects" | "projects" => "etlprojects",
+        "permissions" | "access" => "permissions",
+        "AdminQueries" | "Identity" => "adminqueries",
+        other => return other.to_ascii_lowercase(),
+    };
+    key.to_string()
 }
 
 pub async fn discover(http: &reqwest::Client, web_url: &str) -> Result<WebConfig> {
@@ -57,13 +63,34 @@ fn script_urls(index_html: &str, base: &str) -> Vec<String> {
 }
 
 fn parse_bundle(bundle: &str) -> Option<WebConfig> {
+    parse_gen1(bundle).or_else(|| parse_gen2(bundle))
+}
+
+/// Gen1 `aws-exports`: flat `aws_user_pools_*` keys and an
+/// `aws_cloud_logic_custom` list of `{name, endpoint}`.
+fn parse_gen1(bundle: &str) -> Option<WebConfig> {
     let pool = PoolConfig {
         pool_id: string_value(bundle, "aws_user_pools_id")?,
         client_id: string_value(bundle, "aws_user_pools_web_client_id")?,
     };
     Some(WebConfig {
         pool,
-        gateways: gateways(bundle),
+        gateways: gen1_gateways(bundle),
+    })
+}
+
+/// Gen2 `amplify_outputs`: `auth.user_pool_id`, `auth.user_pool_client_id`
+/// and `custom.API.REST.<name>.endpoint`. The Amplify library in the same
+/// bundle also mentions the Gen1 keys, but only as variables, never with a
+/// quoted value, so it cannot be mistaken for a Gen1 site.
+fn parse_gen2(bundle: &str) -> Option<WebConfig> {
+    let pool = PoolConfig {
+        pool_id: string_value(bundle, "user_pool_id")?,
+        client_id: string_value(bundle, "user_pool_client_id")?,
+    };
+    Some(WebConfig {
+        pool,
+        gateways: gen2_gateways(bundle),
     })
 }
 
@@ -92,7 +119,7 @@ fn string_value(source: &str, key: &str) -> Option<String> {
 }
 
 /// Entries of `aws_cloud_logic_custom: [{name:"…", endpoint:"…"}, …]`.
-fn gateways(bundle: &str) -> HashMap<String, String> {
+fn gen1_gateways(bundle: &str) -> HashMap<String, String> {
     let Some(start) = bundle.find("aws_cloud_logic_custom") else {
         return HashMap::new();
     };
@@ -109,6 +136,62 @@ fn gateways(bundle: &str) -> HashMap<String, String> {
             ))
         })
         .collect()
+}
+
+/// Entries of `"REST": {"<name>": {"endpoint": "…", "region": "…"}, …}`.
+/// Library code can also have a `REST` object (request options, without
+/// endpoints), so the first one that lists any endpoint is the site's.
+fn gen2_gateways(bundle: &str) -> HashMap<String, String> {
+    let Ok(entry) = regex::Regex::new(r#"["']?([A-Za-z0-9_$]+)["']?\s*:\s*\{([^{}]*)\}"#) else {
+        return HashMap::new();
+    };
+    objects_named(bundle, "REST")
+        .map(|rest| {
+            entry
+                .captures_iter(rest)
+                .filter_map(|found| {
+                    let endpoint = string_value(&found[2], "endpoint")?;
+                    Some((
+                        service_key(&found[1]),
+                        endpoint.trim_end_matches('/').to_string(),
+                    ))
+                })
+                .collect::<HashMap<_, _>>()
+        })
+        .find(|gateways| !gateways.is_empty())
+        .unwrap_or_default()
+}
+
+/// Every `{…}` value of `key` in the source, braces balanced.
+fn objects_named<'a>(source: &'a str, key: &str) -> impl Iterator<Item = &'a str> + 'a {
+    let pattern = format!(
+        r#"(?:^|[^A-Za-z0-9_$])["']?{}["']?\s*:\s*\{{"#,
+        regex::escape(key)
+    );
+    let starts: Vec<usize> = regex::Regex::new(&pattern)
+        .map(|found| found.find_iter(source).map(|m| m.end() - 1).collect())
+        .unwrap_or_default();
+    starts
+        .into_iter()
+        .filter_map(move |start| balanced_object(&source[start..]))
+}
+
+/// The object that `source` starts with (`source` begins at its `{`).
+fn balanced_object(source: &str) -> Option<&str> {
+    let mut depth = 0usize;
+    for (offset, ch) in source.char_indices() {
+        match ch {
+            '{' => depth += 1,
+            '}' => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(&source[..=offset]);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
 }
 
 #[cfg(test)]
@@ -174,5 +257,46 @@ if (config['aws_user_pools_id']) { use(config['aws_user_pools_web_client_id']); 
     #[test]
     fn bundle_without_pool_is_rejected() {
         assert!(parse_bundle("var e={}").is_none());
+    }
+
+    /// The shape of a Gen2 site's bundle: the Amplify library's own Gen1 keys
+    /// (as variables), a `REST` options object without endpoints, then the
+    /// embedded `amplify_outputs`.
+    const GEN2_BUNDLE: &str = r#"const{aws_user_pools_id:k,aws_user_pools_web_client_id:_,aws_cloud_logic_custom:N}=e;var o={REST:{headers:async()=>({})}};const S=JSON.parse('{"auth":{"user_pool_id":"ap-south-1_Gen2","aws_region":"ap-south-1","user_pool_client_id":"gen2client","mfa_methods":["TOTP"],"groups":[{"Admin":{"precedence":0}}]},"storage":{"buckets":[{"name":"content","bucket_name":"b"}]},"version":"1.5","custom":{"API":{"REST":{"admin":{"endpoint":"https://a.example/stage/","region":"ap-south-1"},"Identity":{"endpoint":"https://i.example/stage","region":"ap-south-1"},"dataSource":{"endpoint":"https://d.example/stage","region":"ap-south-1"},"projects":{"region":"ap-south-1","endpoint":"https://p.example/stage"},"access":{"endpoint":"https://acc.example/stage","region":"ap-south-1"},"sockets":{"endpoint":"https://s.example/stage","region":"ap-south-1"}}}}}')"#;
+
+    #[test]
+    fn reads_pool_and_gateways_from_a_gen2_bundle() {
+        let config = parse_bundle(GEN2_BUNDLE).unwrap();
+        assert_eq!(config.pool.pool_id, "ap-south-1_Gen2");
+        assert_eq!(config.pool.client_id, "gen2client");
+        let keys: std::collections::BTreeSet<&str> =
+            config.gateways.keys().map(String::as_str).collect();
+        assert_eq!(
+            keys,
+            [
+                "admin",
+                "adminqueries",
+                "data",
+                "etlprojects",
+                "permissions",
+                "sockets"
+            ]
+            .into()
+        );
+        assert_eq!(config.gateways["admin"], "https://a.example/stage");
+        assert_eq!(config.gateways["etlprojects"], "https://p.example/stage");
+        assert_eq!(config.gateways["permissions"], "https://acc.example/stage");
+        assert_eq!(config.gateways["adminqueries"], "https://i.example/stage");
+    }
+
+    #[test]
+    fn gen2_names_map_to_the_same_keys_as_gen1_names() {
+        for (gen1, gen2) in [
+            ("etlProjects", "projects"),
+            ("permissions", "access"),
+            ("AdminQueries", "Identity"),
+        ] {
+            assert_eq!(service_key(gen1), service_key(gen2));
+        }
     }
 }
