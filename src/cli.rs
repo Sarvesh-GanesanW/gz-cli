@@ -161,7 +161,7 @@ pub enum Command {
     Completion(CompletionArgs),
     #[command(about = "Update gz to the latest release")]
     Update(UpdateArgs),
-    #[command(about = "Admin: users, groups, chat budgets, sites, email, billing")]
+    #[command(about = "Admin: users, groups, chat budgets, sites, git repositories, migrations, email, billing")]
     Admin(AdminArgs),
     #[command(about = "Search everything you can access")]
     Search(SearchArgs),
