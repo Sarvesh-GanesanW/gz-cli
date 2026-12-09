@@ -139,7 +139,7 @@ impl App {
                 }
             }
             KeyCode::Char('n') => self.new_chat(),
-            KeyCode::Char('i') => self.chat.focus = ChatFocus::Composer,
+            KeyCode::Char('i') => self.focus_composer(),
             KeyCode::PageUp => self.chat.scroll += self.grid_viewport / 2,
             KeyCode::PageDown => {
                 self.chat.scroll = self.chat.scroll.saturating_sub(self.grid_viewport / 2)
@@ -152,10 +152,17 @@ impl App {
     }
 
     fn on_composer_key(&mut self, key: KeyEvent) {
+        if self.chat.options.picker.is_some() {
+            return self.on_model_picker_key(key);
+        }
         let newline = key
             .modifiers
             .intersects(KeyModifiers::ALT | KeyModifiers::SHIFT);
+        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         match key.code {
+            KeyCode::Char('l') if ctrl => self.open_model_picker(),
+            KeyCode::Char('t') if ctrl => self.cycle_effort(),
+            KeyCode::BackTab => self.cycle_permission(),
             KeyCode::Enter if newline => {
                 self.chat.composer.insert_newline();
             }

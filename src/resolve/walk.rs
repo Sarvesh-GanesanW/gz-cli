@@ -282,4 +282,44 @@ mod tests {
         assert_eq!(values, vec![(0, "Sales"), (1, "DQC")]);
         assert_eq!(walk.positionals, 2);
     }
+
+    #[test]
+    fn every_use_of_a_repeated_flag_is_looked_up() {
+        let line = words(
+            "chat ask hello --ontology-model Sales --ontology-model=Finance --ontology-model 7",
+        );
+        let walked = walk(&command_tree(), &line);
+        let values: Vec<(usize, &str, &str)> = walked
+            .values_of("ontology_model")
+            .iter()
+            .map(|f| (f.word, f.value.as_str(), f.prefix.as_str()))
+            .collect();
+        assert_eq!(
+            values,
+            vec![
+                (4, "Sales", ""),
+                (5, "Finance", "--ontology-model="),
+                (7, "7", "")
+            ]
+        );
+        let plan = crate::resolve::rewrite::plan(&command_tree(), &line);
+        use crate::resolve::Kind;
+        let edits: Vec<(usize, &str, Kind)> = plan
+            .edits
+            .iter()
+            .map(|e| (e.word, e.value.as_str(), e.kind))
+            .collect();
+        assert_eq!(
+            edits,
+            vec![
+                (4, "Sales", Kind::OntologyModel),
+                (5, "Finance", Kind::OntologyModel)
+            ],
+            "both names are swapped; the id is left as it is"
+        );
+        assert_eq!(
+            plan.placeholder(),
+            words("chat ask hello --ontology-model 0 --ontology-model=0 --ontology-model 7")
+        );
+    }
 }

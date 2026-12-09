@@ -373,10 +373,20 @@ pub fn connections_from(rows: &[Value]) -> Vec<LlmConnection> {
 /// Loads the picker's lists. Connections without a model id in the list are
 /// looked up one by one, as the web app does.
 pub async fn load(http: &ApiClient) -> Result<Catalog> {
-    let capabilities = http
-        .request_json("chat", Method::GET, "/chat/capabilities", &[], None)
+    let capabilities = load_capabilities(http).await?;
+    Ok(catalog_from(&capabilities, load_connections(http).await))
+}
+
+/// The chat service's `/chat/capabilities` reply.
+pub async fn load_capabilities(http: &ApiClient) -> Result<Value> {
+    http.request_json("chat", Method::GET, "/chat/capabilities", &[], None)
         .await
-        .context("cannot load the model list")?;
+        .context("cannot load the model list")
+}
+
+/// The user's chat-capable model connections. A connection list that can't
+/// be read offers none, as in the web app's picker.
+pub async fn load_connections(http: &ApiClient) -> Vec<LlmConnection> {
     let rows = http
         .request_json("connections", Method::GET, "/connection", &[], None)
         .await
@@ -400,8 +410,14 @@ pub async fn load(http: &ApiClient) -> Result<Catalog> {
             connection.model_id = detail_model_id(&detail);
         }
     }
-    Ok(Catalog {
-        modes: modes_from(&capabilities),
+    connections
+}
+
+/// The picker's lists from a `/chat/capabilities` reply and the user's
+/// connections.
+pub fn catalog_from(capabilities: &Value, connections: Vec<LlmConnection>) -> Catalog {
+    Catalog {
+        modes: modes_from(capabilities),
         default_mode: capabilities["defaultGroundzeroMode"]
             .as_str()
             .map(str::to_string),
@@ -409,7 +425,7 @@ pub async fn load(http: &ApiClient) -> Result<Catalog> {
             .as_str()
             .map(str::to_string),
         connections,
-        subagent_profiles: subagent_profiles_from(&capabilities),
+        subagent_profiles: subagent_profiles_from(capabilities),
         action_review: capabilities["features"]["actionReview"].as_bool() == Some(true),
         action_review_authorizations: capabilities["features"]["actionReviewAuthorizations"]
             .as_bool()
@@ -423,11 +439,11 @@ pub async fn load(http: &ApiClient) -> Result<Catalog> {
                 .filter_map(|n| n.as_str().map(str::to_string))
                 .collect()
         }),
-        subagent_settings: subagent_settings::limits_from(&capabilities),
-        local_context: crate::assistant::local_context::limits_from(&capabilities),
-        team_skills: crate::skills::team::limits_from(&capabilities),
-        upload_types: crate::assistant::attachments::UploadTypes::from_capabilities(&capabilities),
-    })
+        subagent_settings: subagent_settings::limits_from(capabilities),
+        local_context: crate::assistant::local_context::limits_from(capabilities),
+        team_skills: crate::skills::team::limits_from(capabilities),
+        upload_types: crate::assistant::attachments::UploadTypes::from_capabilities(capabilities),
+    }
 }
 
 #[cfg(test)]

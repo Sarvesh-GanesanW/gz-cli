@@ -97,6 +97,17 @@ impl UploadTypes {
             .collect();
         uploaded.join(", ")
     }
+
+    /// Whether the chat takes a file of this lowercase extension as an
+    /// attachment at all: what an explicit `--attach` may upload.
+    pub fn accepts(&self, extension: &str) -> bool {
+        self.0.iter().any(|ext| ext == extension)
+    }
+
+    /// Every type the chat takes, for messages: `pdf, txt, csv, …`.
+    pub fn accepted(&self) -> String {
+        self.0.join(", ")
+    }
 }
 
 /// What a mentioned path is, deciding how it travels.

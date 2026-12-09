@@ -1,5 +1,6 @@
 pub mod app;
 pub mod chat;
+pub mod chat_options;
 pub mod clipboard;
 pub mod clock;
 pub mod compose;

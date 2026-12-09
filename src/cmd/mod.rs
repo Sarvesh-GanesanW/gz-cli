@@ -23,6 +23,7 @@ pub mod apps;
 pub mod audit;
 pub mod auth;
 pub mod bug_report;
+pub mod chat_compose;
 pub mod chat_continue;
 pub mod civil;
 pub mod code;
@@ -66,6 +67,7 @@ pub mod table_tools;
 pub mod update;
 pub mod usage;
 pub mod usage_compute;
+pub mod usage_report;
 pub mod window;
 
 #[derive(Clone)]
@@ -276,11 +278,7 @@ pub async fn dispatch(rt: &Runtime, command: &Command) -> Result<()> {
         Command::Search(args) => search::run(rt, args).await,
         Command::Run(args) => devloop::run(rt, args).await,
         Command::Sync(args) => devloop::sync(rt, args).await,
-        Command::Usage(args) => match &args.action {
-            None => usage::run(rt).await,
-            Some(crate::cli::UsageAction::Budget) => usage::budget(rt).await,
-            Some(crate::cli::UsageAction::Compute(args)) => usage_compute::run(rt, args).await,
-        },
+        Command::Usage(args) => usage::dispatch(rt, args).await,
         Command::Flows(args) => flows::run(rt, &args.action).await,
         Command::Approvals(args) => approvals::run(rt, &args.action).await,
         Command::Datasets(args) => apps::designer(rt, &args.designer_action()).await,

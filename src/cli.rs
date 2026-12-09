@@ -1359,6 +1359,8 @@ pub enum WarehouseAction {
 pub struct UsageArgs {
     #[command(subcommand)]
     pub action: Option<UsageAction>,
+    #[command(flatten)]
+    pub report: crate::cmd::usage_report::ReportArgs,
 }
 
 #[derive(Subcommand, Debug)]
@@ -1371,6 +1373,20 @@ pub enum UsageAction {
         about = "Compute used and money spent by jobs, dataset refreshes and runs; top spenders; compute left running"
     )]
     Compute(crate::cmd::usage_compute::ComputeArgs),
+    #[command(
+        about = "Every saved agent's runs, tokens and cost per model (default: the last 30 days)"
+    )]
+    AgentModels(crate::cmd::usage_report::RangeArgs),
+    #[command(
+        about = "Agent usage across the site: totals, or by model, source or user (site administrators)"
+    )]
+    Agents(crate::cmd::usage_report::SiteAgentsArgs),
+    #[command(about = "Your own agent usage: totals, by model or source, or your records")]
+    MyAgents(crate::cmd::usage_report::MyAgentsArgs),
+    #[command(about = "Every agent run and test on the site, newest first (site administrators)")]
+    AgentRecords(crate::cmd::usage_report::AgentRecordsArgs),
+    #[command(about = "Save one agent's metrics for a date range as a JSON file")]
+    AgentExport(crate::cmd::usage_report::AgentExportArgs),
 }
 
 #[derive(Args, Debug)]
@@ -3371,7 +3387,13 @@ pub enum ChatAction {
         conversation: Option<String>,
         #[arg(long, help = "Title for a new conversation")]
         title: Option<String>,
+        #[command(flatten)]
+        composer: crate::cmd::chat_compose::ComposerArgs,
     },
+    #[command(
+        about = "Models you can ask with `gz chat ask --model`, their reasoning efforts and the site's default"
+    )]
+    Models,
     #[command(about = "List your conversations", alias = "conversations")]
     List {
         #[arg(long, help = "Match titles and messages")]

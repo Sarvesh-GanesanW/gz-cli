@@ -12,6 +12,7 @@ use unicode_width::UnicodeWidthStr;
 
 use crate::sse::Event;
 use crate::subagents::{self, render as subagent_render, Board, SubagentEvent};
+use crate::tui::chat_options::{ComposerChoice, ComposerOptions};
 
 const TITLE_CHARS: usize = 60;
 
@@ -67,6 +68,9 @@ pub enum ChatUpdate {
     /// the other updates).
     Subagent(Box<SubagentEvent>),
     Notice(String),
+    /// A governed action ran without asking, or an approval was answered
+    /// (the line to show).
+    Decision(String),
     /// The run stopped for a human decision (tool approval, client tool).
     Paused(Value),
     Failed(String),
@@ -100,10 +104,14 @@ pub struct RunRequest {
     pub prompt: String,
     /// Set for a new conversation only.
     pub title: Option<String>,
+    /// The composer's model, effort and permission level.
+    pub composer: ComposerChoice,
 }
 
 impl RunRequest {
-    /// `POST /chat/runs` body, matching `gz chat ask` and the web app.
+    /// `POST /chat/runs` body, matching `gz chat ask` and the web app. A
+    /// picked model is added after the chat's own fields
+    /// ([`Self::apply_choice`]).
     pub fn body(&self) -> Value {
         let mut body = json!({
             "userInput": self.prompt,
@@ -115,7 +123,15 @@ impl RunRequest {
         if let Some(title) = &self.title {
             body["conversationName"] = json!(title);
         }
+        crate::cmd::chat_continue::apply(&mut body, self.composer.base_fields());
         body
+    }
+
+    /// Puts a picked model over the chat's own.
+    pub fn apply_choice(&self, body: &mut Value) {
+        if let Some(selection) = &self.composer.selection {
+            crate::cmd::chat_compose::apply_selection(body, selection);
+        }
     }
 }
 
@@ -131,6 +147,8 @@ pub struct ChatView {
     pub run: Option<ActiveRun>,
     pub list_loaded: bool,
     pub error: Option<String>,
+    /// The composer's model, effort and permission level.
+    pub options: ComposerOptions,
     /// The current run's subagents.
     subagents: Board,
 }
@@ -148,6 +166,7 @@ impl Default for ChatView {
             run: None,
             list_loaded: false,
             error: None,
+            options: ComposerOptions::default(),
             subagents: Board::default(),
         }
     }
@@ -195,6 +214,7 @@ impl ChatView {
         self.messages.clear();
         self.scroll = 0;
         self.error = None;
+        self.options.reset();
     }
 
     pub fn new_chat(&mut self) {
@@ -203,11 +223,15 @@ impl ChatView {
         self.scroll = 0;
         self.error = None;
         self.focus = ChatFocus::Composer;
+        self.options.reset();
     }
 
+    /// Shows a conversation's messages and takes its model as the
+    /// composer's starting point.
     pub fn set_transcript(&mut self, value: &Value) {
         self.messages = parse_transcript(value);
         self.scroll = 0;
+        self.options.set_carried(value);
     }
 
     pub fn composer_text(&self) -> String {
@@ -257,6 +281,7 @@ impl ChatView {
             ChatUpdate::Text(text) => self.append_reply(&text),
             ChatUpdate::Tool(name) => self.push_aside(Role::Tool, format!("⚙ {name}")),
             ChatUpdate::Notice(text) => self.push_aside(Role::Notice, text),
+            ChatUpdate::Decision(line) => self.push_aside(Role::Tool, line),
             ChatUpdate::Paused(details) => {
                 let approval = crate::cmd::stream::Approval::from_event(&details);
                 let mut what = approval.summary.unwrap_or(approval.tool);
@@ -266,9 +291,13 @@ impl ChatView {
                         self.subagents.name_of(&id)
                     ));
                 }
+                let review = approval
+                    .review_note
+                    .map(|note| format!(" Auto review: {note}"))
+                    .unwrap_or_default();
                 self.push_aside(
                     Role::Notice,
-                    format!("Paused: approval needed for {what}. Approve it in the web app or with `gz chat approve`."),
+                    format!("Paused: approval needed for {what}.{review} Approve it in the web app or with `gz chat approve`."),
                 );
                 self.run = None;
             }
@@ -436,6 +465,9 @@ pub fn interpret(event: &Event, web_origin: Option<&str>) -> Signal {
         "tool_error" => ChatUpdate::Notice(format!("⚠ tool failed: {}", text_of(&data))),
         "warning" | "system_warning" => ChatUpdate::Notice(format!("⚠ {}", text_of(&data))),
         "interrupt" | "client_tool_request" => ChatUpdate::Paused(data),
+        "approval_decision" => {
+            ChatUpdate::Decision(crate::cmd::stream::ApprovalDecision::from_event(&data).line())
+        }
         // The run still ends `completed`; the reply above it is incomplete.
         "generation_limit" | "redirect" => match crate::cmd::stream::RunEvent::parse(event) {
             crate::cmd::stream::RunEvent::GenerationLimit(why) => {
@@ -725,11 +757,57 @@ mod tests {
             conversation_id: "c1".into(),
             prompt: "hi".into(),
             title: Some("hi".into()),
+            composer: ComposerChoice::default(),
         };
         let body = req.body();
         assert_eq!(body["conversationId"], "c1");
         assert_eq!(body["conversationName"], "hi");
         assert_eq!(body["assistantMode"], "chat");
+        assert_eq!(body["approvalPolicy"], "ask");
+        assert_eq!(body["planMode"], false);
+        assert_eq!(body["useOntology"], true);
+    }
+
+    #[test]
+    fn approval_decisions_and_auto_review_notes_are_shown() {
+        assert_eq!(
+            interpret(
+                &event(
+                    r#"{"type":"approval_decision","auto":true,"approved":true,"grant":"policy","toolName":"create_filter"}"#
+                ),
+                None
+            ),
+            Signal::Update(ChatUpdate::Decision(
+                "✓ Ran without asking: Create filter, allowed by Allow actions".into()
+            ))
+        );
+        let mut view = streaming_view();
+        view.apply(ChatUpdate::Decision("✓ Approved by alice".into()));
+        assert_eq!(view.messages[1].role, Role::Tool);
+        view.apply(ChatUpdate::Paused(json!({"interrupt_id": "i", "message": "GZ will delete filter Region",
+            "action_preview": {"tool_name": "delete_filter", "reviewNote": "Deleting needs your say."}})));
+        assert!(
+            view.messages.iter().any(|m| m
+                .text
+                .contains("GZ will delete filter Region. Auto review: Deleting needs your say.")),
+            "{:?}",
+            view.messages
+        );
+    }
+
+    #[test]
+    fn a_transcript_sets_the_composers_model_and_another_chat_resets_it() {
+        let mut view = ChatView::default();
+        view.options.set_catalog(&json!({"capabilities": {
+            "defaultGroundzeroMode": "s", "defaultReasoningEffort": "low",
+            "groundzeroModes": [{"value": "o", "label": "Opus", "reasoningEfforts": ["low", "high"]},
+                                {"value": "s", "label": "Sonnet", "reasoningEfforts": ["low"]}]}}));
+        view.set_transcript(
+            &json!({"groundzeroMode": "o", "reasoningEffort": "high", "messages": []}),
+        );
+        assert_eq!(view.options.label(), "Opus · high · Ask");
+        view.new_chat();
+        assert_eq!(view.options.label(), "Sonnet · low · Ask");
     }
 
     #[test]

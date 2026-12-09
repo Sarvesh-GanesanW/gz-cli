@@ -189,6 +189,9 @@ const ROLES: &[(&str, &str, Role)] = &[
     ("jobs lineage versions", "id", Role::Id(LineageAsset)),
     // ontology models
     ("jobs ontology *", "id", Role::Id(OntologyModel)),
+    ("chat ask", "ontology_model", Role::Id(OntologyModel)),
+    // usage
+    ("usage agent-export", "agent", Role::Id(Agent)),
     // tables named database.table, with --warehouse
     ("diff", "table", Role::Text(Text::DatabaseTable)),
     ("bisect", "table", Role::Text(Text::DatabaseTable)),

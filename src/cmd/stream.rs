@@ -337,6 +337,9 @@ pub enum RunEvent {
     Warning(String),
     /// The run asks the user to approve or deny a server-side action.
     Approval(Value),
+    /// A governed action ran without asking, or a user's answer to an
+    /// approval was applied.
+    ApprovalDecision(ApprovalDecision),
     /// The run asks the client to execute one of its declared tools.
     ClientToolRequest(Value),
     Error(String),
@@ -398,6 +401,7 @@ impl RunEvent {
                 Self::Warning(super::model_access::notice(&data).unwrap_or_else(|| message(&data)))
             }
             "interrupt" => Self::Approval(data),
+            "approval_decision" => Self::ApprovalDecision(ApprovalDecision::from_event(&data)),
             "client_tool_request" => Self::ClientToolRequest(data),
             "error" | "failed" => Self::Error(message(&data)),
             "cancelled" | "stopped" => Self::Cancelled,
@@ -595,6 +599,9 @@ pub struct Approval {
     /// The server can never remember this action "always"
     /// (`action_preview.destructive`).
     pub destructive: bool,
+    /// Why the Auto level's review would not run this action by itself
+    /// (`action_preview.reviewNote`, gz-chat-eks agent/approvals.py).
+    pub review_note: Option<String>,
 }
 
 impl Approval {
@@ -617,7 +624,132 @@ impl Approval {
             summary: text(&action["summary"]).or_else(|| text(&data["message"])),
             preview,
             destructive: action["destructive"].as_bool().unwrap_or(false),
+            review_note: text(&action["reviewNote"]).filter(|note| !note.trim().is_empty()),
         }
+    }
+}
+
+/// An `approval_decision` event (gz-chat-eks agent/approvals.py
+/// `auto_decision_event`, agent/approval_flow.py `approval_decision_event`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ApprovalDecision {
+    /// A governed call ran without asking. `grant` says what let it run: a
+    /// standing grant (`conversation`, `always`, `etl`), the Allow level
+    /// (`policy`) or the Auto level's review (`review`, with its `reason`).
+    Automatic {
+        tool: String,
+        grant: String,
+        reason: Option<String>,
+    },
+    /// The user's answer to an approval, applied as the run resumed.
+    Answered {
+        approved: bool,
+        decided_by: Option<String>,
+        /// `once`, `conversation` or `always`.
+        remember: Option<String>,
+    },
+}
+
+/// Prefix of a standing grant's tool name for an external MCP tool:
+/// `mcp:<connection>:<tool>`.
+const MCP_GRANT_PREFIX: &str = "mcp:";
+
+impl ApprovalDecision {
+    pub fn from_event(data: &Value) -> Self {
+        let text = |key: &str| {
+            data[key]
+                .as_str()
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+                .map(str::to_string)
+        };
+        if data["auto"].as_bool() == Some(true) {
+            return Self::Automatic {
+                tool: text("toolName").unwrap_or_else(|| "an action".to_string()),
+                grant: text("grant").unwrap_or_default(),
+                reason: text("reason"),
+            };
+        }
+        Self::Answered {
+            approved: data["approved"].as_bool() == Some(true),
+            decided_by: text("decidedBy"),
+            remember: text("remember"),
+        }
+    }
+
+    /// One line in the web app's words (ground-zero utils/approvalGrants.js
+    /// `autoApprovalRowOf`, components/ApprovalDecision.js):
+    /// `✓ Ran without asking: Create filter, allowed by Auto review: routine`.
+    pub fn line(&self) -> String {
+        match self {
+            Self::Automatic {
+                tool,
+                grant,
+                reason,
+            } => {
+                let mut line = format!("✓ Ran without asking: {}", grant_tool_title(tool));
+                if let Some(allowed_by) = grant_label(grant) {
+                    line.push_str(&format!(", {allowed_by}"));
+                }
+                if let (Some(reason), "review") = (reason, grant.as_str()) {
+                    line.push_str(&format!(": {reason}"));
+                }
+                line
+            }
+            Self::Answered {
+                approved,
+                decided_by,
+                remember,
+            } => {
+                let mut line = if *approved {
+                    "✓ Approved"
+                } else {
+                    "✗ Denied"
+                }
+                .to_string();
+                if let Some(who) = decided_by {
+                    line.push_str(&format!(" by {who}"));
+                }
+                if let Some(label) = remember
+                    .as_deref()
+                    .filter(|_| *approved)
+                    .and_then(grant_label)
+                {
+                    line.push_str(&format!(", {label}"));
+                }
+                line
+            }
+        }
+    }
+}
+
+/// What let a call run without asking, in the web app's words
+/// (approvalGrants.js `GRANT_LABELS`); `None` for `once` and unknown grants.
+fn grant_label(grant: &str) -> Option<&'static str> {
+    Some(match grant {
+        "conversation" => "allowed for this chat",
+        "always" => "allowed always",
+        "etl" => "approved for ETL jobs",
+        "policy" => "allowed by Allow actions",
+        "review" => "allowed by Auto review",
+        _ => return None,
+    })
+}
+
+/// `create_filter` → `Create filter`; `mcp:jira:search_issues` →
+/// `search_issues on jira` (approvalGrants.js `grantToolOf`).
+fn grant_tool_title(tool: &str) -> String {
+    if let Some(rest) = tool.strip_prefix(MCP_GRANT_PREFIX) {
+        if let Some((connection, remote)) = rest.split_once(':') {
+            return format!("{remote} on {connection}");
+        }
+    }
+    let words = tool.replace(['_', '-'], " ");
+    let words = words.trim();
+    let mut chars = words.chars();
+    match chars.next() {
+        Some(first) => first.to_uppercase().chain(chars).collect(),
+        None => String::new(),
     }
 }
 
@@ -779,6 +911,7 @@ impl Printer {
                     subagents::asked_by(&data).map(|id| self.subagents.name_of(&id));
                 self.outcome.interrupt = Some(data)
             }
+            RunEvent::ApprovalDecision(decision) => self.note(&decision.line()),
             RunEvent::Subagent(event) => self.subagent(&event),
             RunEvent::Redirect(redirect) => {
                 let line = redirect.line(self.web_origin.as_deref());
@@ -1064,6 +1197,59 @@ mod tests {
         assert_eq!(
             (legacy.interrupt_id.as_str(), legacy.tool.as_str()),
             ("i1", "x")
+        );
+        assert_eq!(legacy.review_note, None);
+    }
+
+    #[test]
+    fn reads_the_auto_reviews_note_on_an_approval() {
+        // The Auto level asks with the review's note (approvals.py `_review`).
+        let data = serde_json::json!({
+            "type": "interrupt", "interrupt_id": "i2", "message": "GZ will create filter Region",
+            "action_preview": {"tool_name": "create_filter", "summary": "GZ will create filter Region",
+                               "destructive": false, "reviewNote": "The user did not ask for a filter."},
+        });
+        assert_eq!(
+            Approval::from_event(&data).review_note.as_deref(),
+            Some("The user did not ask for a filter.")
+        );
+    }
+
+    #[test]
+    fn approval_decisions_read_like_the_web_rows() {
+        let parse = |data: serde_json::Value| match RunEvent::parse(&event(&data.to_string())) {
+            RunEvent::ApprovalDecision(decision) => decision.line(),
+            other => panic!("not a decision: {other:?}"),
+        };
+        assert_eq!(
+            parse(
+                serde_json::json!({"type": "approval_decision", "source": "agent", "approved": true,
+                "auto": true, "grant": "review", "toolName": "create_filter", "toolUseId": "t1",
+                "summary": "GZ will create filter Region", "decidedBy": "alice",
+                "decidedAt": "2026-12-09T10:00:00+00:00", "reason": "The user asked for it."})
+            ),
+            "✓ Ran without asking: Create filter, allowed by Auto review: The user asked for it."
+        );
+        assert_eq!(
+            parse(
+                serde_json::json!({"type": "approval_decision", "approved": true, "auto": true,
+                "grant": "policy", "toolName": "mcp:jira:search_issues", "reason": "ignored"})
+            ),
+            "✓ Ran without asking: search_issues on jira, allowed by Allow actions"
+        );
+        assert_eq!(
+            parse(
+                serde_json::json!({"type": "approval_decision", "interruptId": "i1",
+                "approved": true, "remember": "conversation", "decidedBy": "alice"})
+            ),
+            "✓ Approved by alice, allowed for this chat"
+        );
+        assert_eq!(
+            parse(
+                serde_json::json!({"type": "approval_decision", "interruptId": "i1",
+                "approved": false, "remember": "once", "decidedBy": "bob"})
+            ),
+            "✗ Denied by bob"
         );
     }
 

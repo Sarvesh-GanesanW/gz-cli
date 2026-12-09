@@ -2,7 +2,8 @@
 
 use crate::cmd::new_uuid;
 use crate::tui::chat::{ActiveRun, ChatFocus, Conversation, RunRequest};
-use crate::tui::fetch::{FetchTarget, Request};
+use crate::tui::chat_options::{self, PickerKey};
+use crate::tui::fetch::{FetchTarget, Request, Task};
 use crate::tui::palette::{Action, Entry};
 
 use super::{App, Tone, CHAT};
@@ -15,6 +16,67 @@ impl App {
             "/chat/conversations?assistantMode=chat".to_string(),
         );
         self.awaiting_chat_list = Some(id);
+    }
+
+    /// Asks once, when the composer is first used, for the models and
+    /// levels it offers.
+    fn ensure_chat_catalog(&mut self) {
+        if self.chat.options.requested {
+            return;
+        }
+        self.chat.options.requested = true;
+        let id = self.next_id();
+        self.outbox.push(Request::Task(Task::new(
+            id,
+            FetchTarget::ChatCatalog,
+            "load chat models",
+            chat_options::fetch_catalog,
+        )));
+    }
+
+    /// `result` is the catalog task's reply, or why it failed in words.
+    pub(super) fn chat_catalog_loaded(&mut self, result: Result<serde_json::Value, String>) {
+        match result {
+            Ok(reply) => self.chat.options.set_catalog(&reply),
+            Err(why) => {
+                // Asked again on the next reload; runs use the chat's own model meanwhile.
+                self.chat.options.requested = false;
+                self.set_status(Tone::Error, why);
+            }
+        }
+    }
+
+    /// Ctrl+L: the model picker.
+    pub(super) fn open_model_picker(&mut self) {
+        self.ensure_chat_catalog();
+        if !self.chat.options.open_picker() {
+            self.set_status(
+                Tone::Info,
+                "The models are still loading · try again in a moment",
+            );
+        }
+    }
+
+    pub(super) fn on_model_picker_key(&mut self, key: crossterm::event::KeyEvent) {
+        match self.chat.options.picker_key(key) {
+            Ok(PickerKey::Picked(label)) => self.set_status(Tone::Ok, format!("Model: {label}")),
+            Ok(PickerKey::Kept) => {}
+            Err(err) => self.set_status(Tone::Error, err),
+        }
+    }
+
+    /// Ctrl+T: the next reasoning effort the model offers.
+    pub(super) fn cycle_effort(&mut self) {
+        match self.chat.options.cycle_effort() {
+            Some(effort) => self.set_status(Tone::Info, format!("Reasoning effort: {effort}")),
+            None => self.set_status(Tone::Info, "This model offers no other reasoning effort"),
+        }
+    }
+
+    /// Shift+Tab: the next permission level the server offers.
+    pub(super) fn cycle_permission(&mut self) {
+        let level = self.chat.options.cycle_permission();
+        self.set_status(Tone::Info, format!("Permission: {}", level.label()));
     }
 
     pub(super) fn load_transcript(&mut self, conversation_id: &str) {
@@ -46,6 +108,13 @@ impl App {
         self.chat.open_conversation(conversation);
         self.chat.focus = ChatFocus::Composer;
         self.load_transcript(&id);
+        self.ensure_chat_catalog();
+    }
+
+    /// `i`: type in the composer.
+    pub(super) fn focus_composer(&mut self) {
+        self.chat.focus = ChatFocus::Composer;
+        self.ensure_chat_catalog();
     }
 
     pub(super) fn new_chat(&mut self) {
@@ -55,6 +124,7 @@ impl App {
         }
         self.open_and_focus(CHAT);
         self.chat.new_chat();
+        self.ensure_chat_catalog();
         self.set_status(Tone::Info, "New chat · type your question and press Enter");
     }
 
@@ -69,6 +139,7 @@ impl App {
             conversation_id,
             prompt,
             title,
+            composer: self.chat.options.choice(),
         }));
         self.set_status(Tone::Info, "Thinking… · Esc to cancel");
     }
@@ -175,6 +246,61 @@ mod tests {
             },
         );
         assert!(!app.chat.is_streaming());
+    }
+
+    #[test]
+    fn the_composer_picks_model_effort_and_permission() {
+        use crate::cmd::chat_compose::Permission;
+        use crate::tui::fetch::FetchTarget;
+        use crossterm::event::{KeyEvent, KeyModifiers};
+        let mut app = app();
+        let asks = |app: &crate::tui::app::App| {
+            app.outbox
+                .iter()
+                .filter(|r| matches!(r, Request::Task(t) if t.target == FetchTarget::ChatCatalog))
+                .count()
+        };
+        assert_eq!(asks(&app), 0, "nothing is asked until the composer is used");
+        app.run_action(Action::NewChat);
+        app.run_action(Action::NewChat);
+        assert_eq!(asks(&app), 1, "the models are asked for once");
+        let catalog_task = app.outbox.iter().find_map(|r| match r {
+            Request::Task(task) if task.target == FetchTarget::ChatCatalog => Some(task.id),
+            _ => None,
+        });
+        let id = catalog_task.expect("the chat page asks for the models");
+        app.fetched(
+            id,
+            FetchTarget::ChatCatalog,
+            Ok(json!({"capabilities": {
+                "defaultGroundzeroMode": "s", "defaultReasoningEffort": "low",
+                "groundzeroModes": [{"value": "s", "label": "Sonnet", "reasoningEfforts": ["low"]},
+                                    {"value": "o", "label": "Opus", "reasoningEfforts": ["low", "high"]}],
+                "features": {"approvalPolicies": ["ask", "confirm_destructive", "auto"]}},
+                "connections": []})),
+        );
+        app.run_action(Action::NewChat);
+        let ctrl = |c| KeyEvent::new(KeyCode::Char(c), KeyModifiers::CONTROL);
+        app.on_key(ctrl('l'));
+        press(&mut app, &[KeyCode::Down, KeyCode::Enter]);
+        app.on_key(ctrl('t'));
+        app.on_key(KeyEvent::new(KeyCode::BackTab, KeyModifiers::SHIFT));
+        assert_eq!(app.chat.options.label(), "Opus · high · Allow");
+        let screen = draw(&mut app, 120, 30);
+        assert!(screen.contains("Opus · high · Allow"), "{screen}");
+        for c in "hi".chars() {
+            app.on_key(key(KeyCode::Char(c)));
+        }
+        press(&mut app, &[KeyCode::Enter]);
+        let Some(Request::StartChat(run)) = app.outbox.last().cloned() else {
+            panic!("no chat run queued");
+        };
+        assert_eq!(run.composer.permission, Permission::Allow);
+        let selection = run.composer.selection.unwrap();
+        assert_eq!(
+            (selection.model.key(), selection.effort.as_deref()),
+            ("o".into(), Some("high"))
+        );
     }
 
     #[test]

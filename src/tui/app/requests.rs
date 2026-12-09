@@ -109,6 +109,10 @@ impl App {
                     Err(err) => self.chat.error = Some(self.explain(&err, "this conversation")),
                 }
             }
+            FetchTarget::ChatCatalog => {
+                let result = result.map_err(|err| self.explain(&err, "the chat models"));
+                self.chat_catalog_loaded(result)
+            }
             FetchTarget::View(view) => self.view_fetched(view, id, result),
             FetchTarget::Action(done) => self.action_finished(done, result),
             FetchTarget::FormChoices => self.form_choices_fetched(id, result),

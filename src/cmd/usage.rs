@@ -7,7 +7,8 @@ use anyhow::Result;
 use reqwest::Method;
 use serde_json::{json, Value};
 
-use crate::cmd::Runtime;
+use crate::cli::{UsageAction, UsageArgs};
+use crate::cmd::{usage_report, Runtime};
 use crate::code_ui::panel::{Panel, Row};
 use crate::code_ui::usage::{compact, group, right_aligned};
 use crate::http::ApiClient;
@@ -44,9 +45,36 @@ pub async fn fetch_budget(http: &ApiClient) -> Result<Value> {
         .await
 }
 
-/// `gz usage`: the panel in a terminal, both replies with `-o json`.
-pub async fn run(rt: &Runtime) -> Result<()> {
-    let account = fetch(&rt.http).await?;
+/// `gz usage` and its subcommands.
+pub async fn dispatch(rt: &Runtime, args: &UsageArgs) -> Result<()> {
+    let Some(action) = &args.action else {
+        return match args.report.by {
+            Some(by) => usage_report::chat_breakdown(rt, by, &args.report.range).await,
+            None => run(rt, &args.report.range).await,
+        };
+    };
+    match action {
+        UsageAction::Budget => budget(rt).await,
+        UsageAction::Compute(args) => crate::cmd::usage_compute::run(rt, args).await,
+        UsageAction::AgentModels(range) => usage_report::agent_models(rt, range).await,
+        UsageAction::Agents(args) => usage_report::site_agents(rt, args).await,
+        UsageAction::MyAgents(args) => usage_report::my_agents(rt, args).await,
+        UsageAction::AgentRecords(args) => usage_report::agent_records(rt, args).await,
+        UsageAction::AgentExport(args) => usage_report::agent_export(rt, args).await,
+    }
+}
+
+/// `gz usage`: the panel in a terminal, both replies with `-o json`, for
+/// the range (the chat service's last 30 days when open).
+pub async fn run(rt: &Runtime, range: &usage_report::RangeArgs) -> Result<()> {
+    let (metrics, budget) = tokio::join!(
+        usage_report::chat_metrics(rt, range),
+        fetch_budget(&rt.http)
+    );
+    let account = AccountUsage {
+        metrics: metrics?,
+        budget: budget?,
+    };
     if rt.format != OutputFormat::Table {
         return rt
             .show(json!({"metrics": account.metrics, "budget": account.budget}))

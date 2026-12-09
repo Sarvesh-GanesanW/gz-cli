@@ -4,11 +4,11 @@ use reqwest::Method;
 use serde_json::{json, Value};
 
 use crate::cli::{AgentsAction, ChatAction, GrantScope};
-use crate::cmd::chat_continue;
 use crate::cmd::stream::{self, Outcome};
 use crate::cmd::sub_agents;
 use crate::cmd::{agent_access, agent_alerts, agent_versions};
 use crate::cmd::{agent_documents, agent_inbox, agent_publications, agent_team};
+use crate::cmd::{chat_compose, chat_continue};
 use crate::cmd::{new_uuid, read_text_arg, seg, Runtime};
 use crate::output::{self, OutputFormat};
 
@@ -599,15 +599,18 @@ pub async fn chat(rt: &Runtime, action: &ChatAction) -> Result<()> {
             prompt,
             conversation,
             title,
+            composer,
         } => {
             ask(
                 rt,
                 &read_text_arg(prompt)?,
                 conversation.as_deref(),
                 title.as_deref(),
+                composer,
             )
             .await
         }
+        ChatAction::Models => chat_compose::list_models(rt).await,
         ChatAction::List {
             search,
             entity_type,
@@ -864,6 +867,7 @@ async fn ask(
     prompt: &str,
     conversation: Option<&str>,
     title: Option<&str>,
+    composer: &chat_compose::ComposerArgs,
 ) -> Result<()> {
     if prompt.trim().is_empty() {
         anyhow::bail!("the prompt is empty");
@@ -876,18 +880,18 @@ async fn ask(
         "useRag": false,
         "supportsActionConfirmations": true,
     });
-    match conversation {
+    let carried = match conversation {
         None => {
             let name = title
                 .map(str::to_string)
                 .unwrap_or_else(|| default_title(prompt));
             body["conversationName"] = json!(name);
+            serde_json::Map::new()
         }
-        Some(id) => chat_continue::apply(
-            &mut body,
-            chat_continue::continued_fields(&rt.http, id).await?,
-        ),
-    }
+        Some(id) => chat_continue::continued_fields(&rt.http, id).await?,
+    };
+    chat_continue::apply(&mut body, carried.clone());
+    chat_compose::apply(rt, &mut body, composer, &carried).await?;
     let run = rt
         .http
         .request_json_with(
@@ -928,6 +932,9 @@ fn report_chat(rt: &Runtime, run_id: &str, outcome: &Outcome, next: Option<&str>
             "paused: approval needed for {}{by}",
             approval.summary.as_deref().unwrap_or(&approval.tool)
         ));
+        if let Some(note) = &approval.review_note {
+            output::info(&format!("auto review: {note}"));
+        }
         output::info(&format!(
             "approve: gz chat approve {run_id} --interrupt '{}'   (add --deny to refuse)",
             approval.interrupt_id

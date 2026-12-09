@@ -111,7 +111,62 @@ fn render_conversation(app: &mut App, frame: &mut Frame, area: Rect) {
         }),
     );
     render_composer(app, frame, composer);
+    if app.chat.options.picker.is_some() {
+        render_model_picker(app, frame, transcript);
+    }
 }
+
+/// The Ctrl+L model list, drawn over the bottom of the transcript, just
+/// above the composer.
+fn render_model_picker(app: &App, frame: &mut Frame, transcript: Rect) {
+    let options = &app.chat.options;
+    let Some(selected) = options.picker else {
+        return;
+    };
+    let models = options.models();
+    let width = transcript.width.saturating_sub(4).min(MODEL_PICKER_WIDTH);
+    let rows = (models.len() as u16)
+        .min(transcript.height.saturating_sub(2))
+        .max(1);
+    let area = Rect {
+        x: transcript.x + 2,
+        y: transcript.y + transcript.height.saturating_sub(rows + 2),
+        width,
+        height: rows + 2,
+    };
+    let inner = width.saturating_sub(2) as usize;
+    let offset = selected.saturating_sub(rows as usize - 1);
+    let lines: Vec<Line> = models
+        .iter()
+        .enumerate()
+        .skip(offset)
+        .take(rows as usize)
+        .map(|(i, model)| {
+            let efforts = model.efforts().join(" ");
+            let text = fit(&format!("{}  {efforts}", model.label()), inner);
+            let style = if i == selected {
+                theme::selected_row()
+            } else {
+                Style::default()
+            };
+            Line::from(Span::styled(format!("{text:<inner$}"), style))
+        })
+        .collect();
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(theme::border(true))
+        .title(Span::styled(" Model ", theme::brand()))
+        .title(
+            Line::from(Span::styled(" ⏎ pick · esc close ", theme::muted()))
+                .alignment(Alignment::Right),
+        );
+    frame.render_widget(ratatui::widgets::Clear, area);
+    frame.render_widget(Paragraph::new(lines).block(block), area);
+}
+
+/// Widest the model picker grows.
+const MODEL_PICKER_WIDTH: u16 = 64;
 
 /// Transcript as styled lines: a label line per turn, wrapped text below.
 fn transcript_lines(app: &App, width: usize) -> Vec<Line<'static>> {
@@ -215,7 +270,7 @@ fn render_composer(app: &mut App, frame: &mut Frame, area: Rect) {
     let hint = if app.chat.is_streaming() {
         " esc cancel "
     } else if focused {
-        " ⏎ send · alt+⏎ newline "
+        " ⏎ send · alt+⏎ newline · ^L model · ^T effort · ⇧tab permission "
     } else {
         " i to type "
     };
@@ -231,7 +286,11 @@ fn render_composer(app: &mut App, frame: &mut Frame, area: Rect) {
                 theme::muted()
             },
         ))
-        .title(Line::from(Span::styled(hint, theme::muted())).alignment(Alignment::Right));
+        .title(Line::from(Span::styled(hint, theme::muted())).alignment(Alignment::Right))
+        .title_bottom(Line::from(Span::styled(
+            format!(" {} ", app.chat.options.label()),
+            theme::muted(),
+        )));
     let cursor = if focused {
         Style::default().add_modifier(Modifier::REVERSED)
     } else {

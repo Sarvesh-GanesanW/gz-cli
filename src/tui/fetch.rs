@@ -35,6 +35,8 @@ pub enum FetchTarget {
     ChatTranscript {
         conversation_id: String,
     },
+    /// The models and permission levels the chat composer offers.
+    ChatCatalog,
     /// A full-screen view on the stack.
     View(ViewId),
     /// A row action's request.
@@ -323,6 +325,7 @@ async fn stream_chat(
             crate::cmd::chat_continue::continued_fields(client, &req.conversation_id).await?;
         crate::cmd::chat_continue::apply(&mut body, fields);
     }
+    req.apply_choice(&mut body);
     let mut headers = vec![("X-Request-ID", new_uuid())];
     if let Some(refresh) = client.refresh_token().await {
         headers.push(("X-Refresh-Token", refresh));
@@ -446,6 +449,7 @@ mod tests {
             conversation_id: "c1".into(),
             prompt: "and now?".into(),
             title: None,
+            composer: Default::default(),
         };
         stream_chat(&test_stub::client(&base), &request, &tx)
             .await
@@ -470,6 +474,61 @@ mod tests {
         assert_eq!(
             notices,
             ["⚠ the answer is incomplete. Response generation stopped: maximum time limit (900s) reached."]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_picked_model_and_level_replace_the_chats_own() {
+        use crate::assistant::models::{GroundzeroMode, Model, Selection};
+        use crate::cmd::chat_compose::Permission;
+        let (base, server) = test_stub::serve(vec![
+            test_stub::Reply::json(
+                r#"{"conversationId":"c1","modelProvider":"OPENAI","modelConnectionName":"team-gpt","modelId":"gpt-6","reasoningEffort":"low","documentIds":["d1"],"messages":[]}"#,
+            ),
+            test_stub::Reply::json(r#"{"runId":"r1"}"#),
+            test_stub::Reply {
+                status: 200,
+                content_type: "text/event-stream",
+                body: b"id: 1\ndata: {\"type\":\"run_status\",\"status\":\"completed\"}\n\ndata: [DONE]\n\n"
+                    .to_vec(),
+            },
+        ])
+        .await;
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let opus = GroundzeroMode {
+            value: "opus".into(),
+            label: "Opus".into(),
+            efforts: vec!["low".into(), "high".into()],
+            context_window: None,
+            long_context: None,
+        };
+        let request = RunRequest {
+            tag: 1,
+            conversation_id: "c1".into(),
+            prompt: "again".into(),
+            title: None,
+            composer: crate::tui::chat_options::ComposerChoice {
+                selection: Some(Selection {
+                    model: Model::Groundzero(opus),
+                    effort: Some("high".into()),
+                }),
+                permission: Permission::Auto,
+            },
+        };
+        stream_chat(&test_stub::client(&base), &request, &tx)
+            .await
+            .unwrap();
+        let seen = server.await.unwrap();
+        let body: Value = serde_json::from_str(seen[1].split_once("\r\n\r\n").unwrap().1).unwrap();
+        assert_eq!(
+            body,
+            serde_json::json!({
+                "userInput": "again", "conversationId": "c1", "assistantMode": "chat",
+                "supportsActionConfirmations": true, "approvalPolicy": "auto",
+                "planMode": false, "useOntology": true,
+                "groundzeroMode": "opus", "reasoningEffort": "high",
+                "docIds": ["d1"], "useRag": true,
+            })
         );
     }
 }
