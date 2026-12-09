@@ -1601,6 +1601,63 @@ pub struct TableArgs {
 }
 
 #[derive(Subcommand, Debug)]
+pub enum TableBranchAction {
+    #[command(
+        about = "Start a branch at a snapshot, or a write branch a run can write to",
+        long_about = crate::cmd::table_tools::args::BRANCH_CREATE_ABOUT
+    )]
+    Create(crate::cmd::table_tools::args::BranchCreateArgs),
+    #[command(
+        about = "Remove a branch; snapshots only it kept can then expire (asks first)",
+        after_help = "Example:\n  gz table branch remove sales.orders backfill"
+    )]
+    Remove(crate::cmd::table_tools::args::RefNameArgs),
+    #[command(
+        about = "Move main to a write branch and remove the branch (asks first)",
+        long_about = crate::cmd::table_tools::args::BRANCH_PUBLISH_ABOUT
+    )]
+    Publish(crate::cmd::table_tools::args::RefNameArgs),
+}
+
+#[derive(Subcommand, Debug)]
+pub enum TableTagAction {
+    #[command(
+        about = "Name a snapshot so it is kept",
+        long_about = crate::cmd::table_tools::args::TAG_CREATE_ABOUT
+    )]
+    Create(crate::cmd::table_tools::args::TagCreateArgs),
+    #[command(
+        about = "Remove a tag; its snapshot can then expire (asks first)",
+        after_help = "Example:\n  gz table tag remove sales.orders month-end-close"
+    )]
+    Remove(crate::cmd::table_tools::args::RefNameArgs),
+}
+
+#[derive(Subcommand, Debug)]
+pub enum TableMaintenanceAction {
+    #[command(
+        about = "Tables of a warehouse under scheduled maintenance, and how their last runs went",
+        after_help = "Site admins only.\n\nExample:\n  gz table maintenance list --warehouse Lineage"
+    )]
+    List(crate::cmd::table_tools::args::WarehouseTarget),
+    #[command(
+        about = "Expire snapshots and compact a table on a schedule",
+        long_about = crate::cmd::table_tools::args::MAINTENANCE_SET_ABOUT
+    )]
+    Set(crate::cmd::table_tools::args::MaintenanceSetArgs),
+    #[command(
+        about = "Take a table out of scheduled maintenance (asks first)",
+        after_help = "The warehouse's run is removed with its last table. Site admins only.\n\nExample:\n  gz table maintenance remove sales.orders --yes"
+    )]
+    Remove(crate::cmd::table_tools::args::MaintenanceRemoveArgs),
+    #[command(
+        about = "Run the warehouse's maintenance now, for every scheduled table (asks first)",
+        after_help = "Expires snapshots and starts up to 5 compactions (Spark sessions), as the nightly run does. Site admins only.\n\nExample:\n  gz table maintenance run --warehouse Lineage --yes"
+    )]
+    Run(crate::cmd::table_tools::args::MaintenanceRunArgs),
+}
+
+#[derive(Subcommand, Debug)]
 pub enum TableAction {
     #[command(about = "Show schema of every namespace in a warehouse")]
     Schemas { warehouse: String },
@@ -1720,6 +1777,46 @@ pub enum TableAction {
         long_about = ROLLBACK_ABOUT
     )]
     Rollback(TableRollbackArgs),
+    #[command(
+        about = "How a table is partitioned and sorted",
+        long_about = crate::cmd::table_tools::args::LAYOUT_ABOUT
+    )]
+    Layout(crate::cmd::table_tools::args::TableTarget),
+    #[command(
+        about = "Add or remove partition fields",
+        long_about = crate::cmd::table_tools::args::PARTITION_ABOUT
+    )]
+    Partition(crate::cmd::table_tools::args::PartitionArgs),
+    #[command(
+        about = "Replace the order rows are written in",
+        long_about = crate::cmd::table_tools::args::SORT_ORDER_ABOUT
+    )]
+    SortOrder(crate::cmd::table_tools::args::SortOrderArgs),
+    #[command(about = "Create, remove and publish a table's branches")]
+    Branch {
+        #[command(subcommand)]
+        action: TableBranchAction,
+    },
+    #[command(about = "Create and remove a table's tags")]
+    Tag {
+        #[command(subcommand)]
+        action: TableTagAction,
+    },
+    #[command(
+        about = "Dropped tables you can restore",
+        long_about = crate::cmd::table_tools::args::DROPPED_ABOUT
+    )]
+    Dropped(crate::cmd::table_tools::args::WarehouseTarget),
+    #[command(
+        about = "Bring back a dropped table under its old name",
+        long_about = crate::cmd::table_tools::args::RESTORE_ABOUT
+    )]
+    Restore(crate::cmd::table_tools::args::RestoreArgs),
+    #[command(about = "Scheduled snapshot expiry and compaction (site admins)")]
+    Maintenance {
+        #[command(subcommand)]
+        action: TableMaintenanceAction,
+    },
 }
 
 #[derive(Args, Debug)]

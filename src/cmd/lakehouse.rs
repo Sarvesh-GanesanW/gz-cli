@@ -410,6 +410,16 @@ pub async fn table(rt: &Runtime, action: &TableAction) -> Result<()> {
         TableAction::Versions(args) => crate::cmd::table_history::versions(rt, args).await,
         TableAction::Profile(args) => crate::cmd::table_tools::profile::run(rt, args).await,
         TableAction::Rollback(args) => crate::cmd::table_tools::rollback::run(rt, args).await,
+        TableAction::Layout(target) => crate::cmd::table_tools::layout::show(rt, target).await,
+        TableAction::Partition(args) => crate::cmd::table_tools::layout::partition(rt, args).await,
+        TableAction::SortOrder(args) => crate::cmd::table_tools::layout::sort_order(rt, args).await,
+        TableAction::Branch { action } => crate::cmd::table_tools::run_branch(rt, action).await,
+        TableAction::Tag { action } => crate::cmd::table_tools::run_tag(rt, action).await,
+        TableAction::Dropped(target) => crate::cmd::table_tools::dropped::list(rt, target).await,
+        TableAction::Restore(args) => crate::cmd::table_tools::dropped::restore(rt, args).await,
+        TableAction::Maintenance { action } => {
+            crate::cmd::table_tools::run_maintenance(rt, action).await
+        }
         TableAction::Schemas { warehouse } => {
             rt.get(SVC, &path("/lakehouse/schema", &[warehouse]), &[])
                 .await

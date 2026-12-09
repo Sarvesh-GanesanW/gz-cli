@@ -140,14 +140,18 @@ pub fn written_tables(lineage: &Value) -> Vec<WrittenTable> {
 /// Letters, digits, `_` and `-`, at most 64: Spark reads a branch as
 /// `<table>.branch_<name>` and a run passes the name on as one word.
 pub fn check_branch(name: &str) -> Result<()> {
+    check_write_branch(name, "--branch")
+}
+
+/// [`check_branch`] for a name given as `what` (a flag, or "a write
+/// branch name").
+pub fn check_write_branch(name: &str, what: &str) -> Result<()> {
     let allowed = |c: char| c.is_ascii_alphanumeric() || c == '_' || c == '-';
     if name.is_empty() || name.chars().count() > MAX_BRANCH_CHARS || !name.chars().all(allowed) {
-        bail!(
-            "--branch must be 1 to {MAX_BRANCH_CHARS} letters, digits, '_' or '-' (got '{name}')"
-        );
+        bail!("{what} must be 1 to {MAX_BRANCH_CHARS} letters, digits, '_' or '-' (got '{name}')");
     }
     if name.eq_ignore_ascii_case("main") {
-        bail!("--branch can't be main: main is what publishing changes");
+        bail!("{what} can't be main: main is what publishing changes");
     }
     Ok(())
 }

@@ -161,6 +161,7 @@ pub(crate) fn tabular(value: &Value) -> &Value {
         "runs",
         "streams",
         "schedules",
+        "droppedTables",
     ] {
         if let Some(inner @ Value::Array(_)) = map.get(key) {
             return inner;

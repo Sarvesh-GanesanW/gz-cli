@@ -243,3 +243,60 @@ fn columns_still_scroll_when_a_narrow_terminal_cant_hold_them() {
     assert!(screen.contains("more ▶"), "{screen}");
     assert!(screen.contains('…'), "{screen}");
 }
+
+#[test]
+fn a_tables_details_show_its_layout() {
+    let mut app = at_tables();
+    press(&mut app, &[KeyCode::Char('i')]);
+    answer_path(
+        &mut app,
+        "/lakehouse/tables/Manufacturing-Lineage/manufacturing/high_risk_readings/layout",
+        json!({"status": 200, "response": {
+            "partitionSpec": [{"name": "reading_day", "column": "read_at", "transform": "day"}],
+            "sortOrder": [{"column": "udi", "transform": "identity", "direction": "asc", "nullOrder": "nulls-first"}],
+        }}),
+    );
+    let screen = draw(&mut app, 120, 30);
+    assert!(screen.contains("Layout"), "{screen}");
+    assert!(screen.contains("reading_day"), "{screen}");
+}
+
+#[test]
+fn table_keys_open_the_branch_layout_and_sort_forms() {
+    let mut app = at_tables();
+    for (key, title) in [
+        ('b', "Create branch or tag"),
+        ('x', "Remove branch or tag"),
+        ('w', "Create write branch"),
+        ('P', "Publish write branch"),
+        ('L', "Change partitioning"),
+        ('S', "Set sort order"),
+    ] {
+        press(&mut app, &[KeyCode::Char(key)]);
+        let screen = draw(&mut app, 120, 30);
+        assert!(screen.contains(title), "{key}: {screen}");
+        press(&mut app, &[KeyCode::Esc]);
+    }
+}
+
+#[test]
+fn warehouse_details_list_dropped_tables() {
+    let mut app = app();
+    app.open_and_focus(resource("Lakehouse", "Warehouses"));
+    answer(
+        &mut app,
+        json!({"status": 200, "response": [{"id": 1, "name": "wh"}]}),
+    );
+    press(&mut app, &[KeyCode::Char('i')]);
+    answer_path(
+        &mut app,
+        "/lakehouse/dropped-tables/wh",
+        json!({"status": 200, "response": {"droppedTables": [
+            {"dropId": 42, "databaseName": "sales", "tableName": "orders", "droppedBy": "ana",
+             "droppedAt": "2026-11-08T10:00:00+00:00"},
+        ]}}),
+    );
+    let screen = draw(&mut app, 120, 40);
+    assert!(screen.contains("Dropped tables"), "{screen}");
+    assert!(screen.contains("42") && screen.contains("ana"), "{screen}");
+}

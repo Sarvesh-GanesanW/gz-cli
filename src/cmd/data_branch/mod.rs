@@ -27,6 +27,7 @@ mod stored_names;
 mod tables;
 
 pub use args::{BranchJobArgs, DiscardArgs, PublishArgs, TryArgs};
+pub(crate) use tables::check_write_branch;
 
 use anyhow::{bail, Context, Result};
 use reqwest::Method;
@@ -277,14 +278,20 @@ async fn require_branch_runs(rt: &Runtime) -> Result<()> {
     Ok(())
 }
 
-async fn make_write_branch(rt: &Runtime, table: &LakehouseTable, branch: &str) -> Result<()> {
+/// Starts write branch `branch` of `table`; returns the provider's
+/// `response` (`{name, snapshotId, writable}`).
+pub(crate) async fn make_write_branch(
+    rt: &Runtime,
+    table: &LakehouseTable,
+    branch: &str,
+) -> Result<Value> {
     let path = table.path(&format!("write-branches/{}", seg(branch)));
     match rt
         .http
         .request_json(LAKEHOUSE, Method::PUT, &path, &[], None)
         .await
     {
-        Ok(_) => Ok(()),
+        Ok(reply) => Ok(reply["response"].clone()),
         Err(err) if route_missing(&err) => {
             bail!("the lakehouse provider doesn't support write branches yet: {NOT_DEPLOYED}")
         }
@@ -292,13 +299,58 @@ async fn make_write_branch(rt: &Runtime, table: &LakehouseTable, branch: &str) -
     }
 }
 
-async fn drop_branch(rt: &Runtime, table: &LakehouseTable, branch: &str) -> Result<()> {
+/// Removes branch `branch` of `table`; returns the provider's `response`
+/// (`{name, deleted}`).
+pub(crate) async fn drop_branch(
+    rt: &Runtime,
+    table: &LakehouseTable,
+    branch: &str,
+) -> Result<Value> {
     let path = table.path(&format!("branches/{}", seg(branch)));
     rt.http
         .request_json(LAKEHOUSE, Method::DELETE, &path, &[], None)
         .await
-        .map(|_| ())
+        .map(|reply| reply["response"].clone())
         .with_context(|| format!("cannot drop branch {branch} of {table}"))
+}
+
+/// Fast-forwards main of `table` to write branch `branch` and removes the
+/// branch; returns the provider's `response` (`{name, published,
+/// previousSnapshotId, currentSnapshotId, snapshots}`). The error is the
+/// provider's reason, with where to look next.
+pub(crate) async fn publish_write_branch(
+    rt: &Runtime,
+    table: &LakehouseTable,
+    branch: &str,
+) -> Result<Value> {
+    let path = table.path(&format!("write-branches/{}/publish", seg(branch)));
+    match rt
+        .http
+        .request_json(LAKEHOUSE, Method::POST, &path, &[], None)
+        .await
+    {
+        Ok(reply) => Ok(reply["response"].clone()),
+        Err(err) if route_missing(&err) => {
+            bail!("the lakehouse provider doesn't support publishing yet: {NOT_DEPLOYED}")
+        }
+        Err(err) => bail!(
+            "{}",
+            with_quality_hint(table, crate::http::readable_error(&format!("{err:#}")))
+        ),
+    }
+}
+
+/// What publishing did to one table, in a line.
+pub(crate) fn published_line(table: &LakehouseTable, reply: &Value) -> String {
+    if reply["published"] != json!(true) {
+        return format!("{table}: the branch had nothing new; main is unchanged");
+    }
+    format!(
+        "{table}: main moved from {} to {} ({} commit(s))",
+        reply["previousSnapshotId"].as_str().unwrap_or("?"),
+        reply["currentSnapshotId"].as_str().unwrap_or("?"),
+        reply["snapshots"].as_array().map_or(0, Vec::len)
+    )
 }
 
 /// Undo the branches made so far when the try can't go on.
@@ -662,23 +714,13 @@ pub async fn publish(rt: &Runtime, args: &PublishArgs) -> Result<()> {
     )?;
     let mut published = Vec::new();
     for (table, _) in &found {
-        let path = table.path(&format!("write-branches/{}/publish", seg(&args.branch)));
-        let reply = match rt
-            .http
-            .request_json(LAKEHOUSE, Method::POST, &path, &[], None)
-            .await
-        {
+        let reply = match publish_write_branch(rt, table, &args.branch).await {
             Ok(reply) => reply,
-            Err(err) => {
+            Err(cause) => {
                 let done: Vec<String> = published
                     .iter()
                     .map(|(t, _): &(LakehouseTable, Value)| t.to_string())
                     .collect();
-                let cause = if route_missing(&err) {
-                    format!("the lakehouse provider doesn't support publishing yet: {NOT_DEPLOYED}")
-                } else {
-                    with_quality_hint(table, crate::http::readable_error(&format!("{err:#}")))
-                };
                 bail!(
                     "{table} was not published: {cause}. Published already: {}",
                     if done.is_empty() {
@@ -689,7 +731,7 @@ pub async fn publish(rt: &Runtime, args: &PublishArgs) -> Result<()> {
                 );
             }
         };
-        published.push((table.clone(), reply["response"].clone()));
+        published.push((table.clone(), reply));
     }
     if rt.format != OutputFormat::Table {
         return rt
@@ -704,18 +746,7 @@ pub async fn publish(rt: &Runtime, args: &PublishArgs) -> Result<()> {
             .await;
     }
     for (table, reply) in &published {
-        if reply["published"] == json!(true) {
-            output::success(&format!(
-                "{table}: main moved from {} to {} ({} commit(s))",
-                reply["previousSnapshotId"].as_str().unwrap_or("?"),
-                reply["currentSnapshotId"].as_str().unwrap_or("?"),
-                reply["snapshots"].as_array().map_or(0, Vec::len)
-            ));
-        } else {
-            output::success(&format!(
-                "{table}: the branch had nothing new; main is unchanged"
-            ));
-        }
+        output::success(&published_line(table, reply));
     }
     Ok(())
 }

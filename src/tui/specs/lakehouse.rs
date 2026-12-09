@@ -11,6 +11,8 @@
 //!   (schemas.py:535-575; web etlUtlis.js:554-573)
 //! - `PATCH /lakehouse/warehouse/{id}/description {description}` (≤1000 chars, warehouses.py:94-126)
 //! - `DELETE /lakehouse/warehouse/{id}`: 409 while it still holds data (warehouses.py:63-91)
+//! - table branches, tags, layout, scheduled maintenance and dropped tables:
+//!   see `table_actions` (the same requests as `gz table …`)
 //! - saved queries: `GET /lakehouse/query` (the caller's own, bare array), `GET /lakehouse/query/{Id}`
 //!   → `{query}`, `POST /lakehouse/query/rename/{Id} {name}`, `DELETE /lakehouse/query/{Id}`
 //!   (saved_queries.py:70-182)
@@ -28,6 +30,8 @@ use crate::tui::shape;
 use crate::tui::views::sql::SqlView;
 use crate::tui::views::table_preview::{TablePreview, TableRef};
 use crate::tui::views::Ctx;
+
+mod table_actions;
 
 // ---------- warehouses ----------
 
@@ -143,6 +147,8 @@ pub static WAREHOUSES: ScreenSpec = ScreenSpec {
                 empty: "No tables have data policies",
                 limit: 50,
             },
+            table_actions::DROPPED_TABLES,
+            table_actions::SCHEDULES,
         ],
         copy: Some(CopySpec {
             label: "bucket",
@@ -150,7 +156,13 @@ pub static WAREHOUSES: ScreenSpec = ScreenSpec {
         }),
         ..DetailSpec::BLANK
     }),
-    actions: &[OPEN_SQL, EDIT_DESCRIPTION, DELETE_WAREHOUSE],
+    actions: &[
+        OPEN_SQL,
+        EDIT_DESCRIPTION,
+        DELETE_WAREHOUSE,
+        table_actions::RESTORE_DROPPED,
+        table_actions::RUN_MAINTENANCE,
+    ],
     links: &[LinkSpec {
         key: 'Q',
         label: "saved queries",
@@ -259,17 +271,28 @@ pub static TABLES: ScreenSpec = ScreenSpec {
                 DetailField::new("Created by", &["createdBy"], Format::Text).optional(),
             ]),
         }],
+        related: &[table_actions::LAYOUT],
         copy: Some(CopySpec {
             label: "database.table",
             template: "{databaseName}.{tableName}",
         }),
         ..DetailSpec::BLANK
     }),
-    actions: &[ActionSpec::new(
-        's',
-        "Query with SQL",
-        ActionKind::Custom(|row, ctx| open_table_sql(&table_ref(row), ctx)),
-    )],
+    actions: &[
+        ActionSpec::new(
+            's',
+            "Query with SQL",
+            ActionKind::Custom(|row, ctx| open_table_sql(&table_ref(row), ctx)),
+        ),
+        table_actions::CREATE_REF,
+        table_actions::REMOVE_REF,
+        table_actions::CREATE_WRITE_BRANCH,
+        table_actions::PUBLISH_WRITE_BRANCH,
+        table_actions::CHANGE_PARTITIONING,
+        table_actions::SET_SORT_ORDER,
+        table_actions::SCHEDULE_MAINTENANCE,
+        table_actions::UNSCHEDULE_MAINTENANCE,
+    ],
     keys: &[KeyHelp {
         keys: "⏎",
         what: "preview the table (schema, sample rows, snapshots)",

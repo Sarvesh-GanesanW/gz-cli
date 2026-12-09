@@ -1,15 +1,86 @@
-//! `gz table profile` and `gz table rollback`: a lakehouse table's column
-//! statistics, and moving its main back to an earlier snapshot. Both name
-//! the table the same way and read its history first.
+//! `gz table` commands that work on one lakehouse table or warehouse by
+//! name: column statistics (`profile`), moving main back (`rollback`),
+//! branches and tags (`refs`), partitioning and sort order (`layout`),
+//! dropped tables (`dropped`) and scheduled maintenance (`maintenance`).
+//! They all name the table the same way.
 
+pub(crate) mod args;
+pub(crate) mod dropped;
+pub(crate) mod layout;
+pub(crate) mod maintenance;
 pub(crate) mod profile;
+pub(crate) mod refs;
 pub(crate) mod rollback;
 
 use anyhow::{bail, Result};
 
-use crate::cli::ShellArgs;
+use crate::cli::{ShellArgs, TableBranchAction, TableMaintenanceAction, TableTagAction};
+use crate::cmd::lakehouse_table::LakehouseTable;
 use crate::cmd::Runtime;
 use crate::table_history::{History, TableName};
+
+/// `gz table branch …`.
+pub async fn run_branch(rt: &Runtime, action: &TableBranchAction) -> Result<()> {
+    match action {
+        TableBranchAction::Create(args) => refs::create_branch(rt, args).await,
+        TableBranchAction::Remove(args) => refs::remove(rt, refs::RefKind::Branch, args).await,
+        TableBranchAction::Publish(args) => refs::publish(rt, args).await,
+    }
+}
+
+/// `gz table tag …`.
+pub async fn run_tag(rt: &Runtime, action: &TableTagAction) -> Result<()> {
+    match action {
+        TableTagAction::Create(args) => refs::create_tag(rt, args).await,
+        TableTagAction::Remove(args) => refs::remove(rt, refs::RefKind::Tag, args).await,
+    }
+}
+
+/// `gz table maintenance …`.
+pub async fn run_maintenance(rt: &Runtime, action: &TableMaintenanceAction) -> Result<()> {
+    match action {
+        TableMaintenanceAction::List(args) => maintenance::list(rt, args).await,
+        TableMaintenanceAction::Set(args) => maintenance::set(rt, args).await,
+        TableMaintenanceAction::Remove(args) => maintenance::remove(rt, args).await,
+        TableMaintenanceAction::Run(args) => maintenance::run(rt, args).await,
+    }
+}
+
+/// The warehouse `--warehouse` names (a name or an id), else the one
+/// `gz sql` remembers, else a choice on the terminal.
+pub(crate) async fn warehouse_name(rt: &Runtime, flag: Option<&str>) -> Result<String> {
+    let shell = ShellArgs {
+        warehouse: flag.map(str::to_string),
+        ..ShellArgs::default()
+    };
+    Ok(crate::sql::warehouse(rt, &shell).await?.name)
+}
+
+/// A refused request as "{what}: {the provider's reason}. {next}", so the
+/// reason comes first and the next step last.
+pub(crate) fn refused(err: anyhow::Error, what: &str, next: &str) -> anyhow::Error {
+    let reason = crate::http::readable_error(&format!("{err:#}"));
+    anyhow::anyhow!("{what}: {}. {next}", reason.trim_end_matches('.'))
+}
+
+/// The table `text` names, with its warehouse chosen as [`warehouse_name`]
+/// chooses it when `text` names none.
+pub(crate) async fn locate_table(
+    rt: &Runtime,
+    text: &str,
+    flag: Option<&str>,
+) -> Result<LakehouseTable> {
+    let target = Target::parse(text)?;
+    let shell = target.shell(&ShellArgs {
+        warehouse: flag.map(str::to_string),
+        ..ShellArgs::default()
+    })?;
+    let warehouse = crate::sql::warehouse(rt, &shell).await?;
+    Ok(LakehouseTable {
+        warehouse: warehouse.name,
+        name: target.table,
+    })
+}
 
 /// A table as the user named it: `WAREHOUSE.DATABASE.TABLE`, or
 /// `DATABASE.TABLE` with the warehouse from `--warehouse` or the profile.
