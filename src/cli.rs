@@ -2964,6 +2964,129 @@ pub enum AgentsAction {
     ClearQuota { id: String },
     #[command(about = "Remove a tag from an agent")]
     Untag { id: String, key: String },
+    #[command(about = "Alert rules on failures or spend, their email, and governance alert email")]
+    Alerts {
+        #[command(subcommand)]
+        action: AgentAlertsAction,
+    },
+    #[command(about = "Saved versions of an agent: list, show, diff and restore")]
+    Versions {
+        #[command(subcommand)]
+        action: AgentVersionsAction,
+    },
+    #[command(
+        about = "Copy an agent into a new draft that needs its own approval",
+        long_about = "Copy an agent into a new draft that needs its own approval. \
+Approvals, client tokens and the spending limit stay with the original."
+    )]
+    Clone {
+        #[arg(help = "Agent id or name")]
+        id: String,
+        #[arg(
+            long,
+            help = "Name of the copy: a letter, then letters, digits, _ or -"
+        )]
+        name: String,
+        #[arg(long, help = "Description of the copy (default: the original's)")]
+        description: Option<String>,
+        #[arg(
+            long = "from-version",
+            value_name = "VERSION",
+            value_parser = clap::value_parser!(u32).range(1..),
+            help = "Copy this saved version instead of the current draft"
+        )]
+        from_version: Option<u32>,
+        #[arg(
+            long = "tag",
+            value_name = "KEY=VALUE",
+            help = "Tag the copy (repeatable); added to the original's tags"
+        )]
+        tags: Vec<String>,
+        #[arg(
+            long = "new-id",
+            value_name = "UUID",
+            help = "Id for the copy, so a retried clone can't make two (default: a new one)"
+        )]
+        new_id: Option<String>,
+    },
+    #[command(about = "Starter templates a new agent can begin from")]
+    Templates {
+        #[command(subcommand)]
+        action: AgentTemplatesAction,
+    },
+    #[command(
+        about = "Suggest instructions for an agent from a goal, a draft, or both",
+        long_about = "Suggest instructions for an agent from a goal, existing instructions, or \
+both. The model call is charged to you; nothing is saved. Apply the suggestion with \
+`gz agents update`."
+    )]
+    AssistInstructions {
+        #[arg(
+            long,
+            value_name = "TEXT|@FILE|@-",
+            required_unless_present = "instructions",
+            help = "What the agent should do (or @file, @- for stdin)"
+        )]
+        goal: Option<String>,
+        #[arg(
+            long,
+            value_name = "TEXT|@FILE|@-",
+            help = "Instructions to improve (or @file, @- for stdin)"
+        )]
+        instructions: Option<String>,
+        #[arg(
+            long = "tool",
+            value_name = "NAME",
+            help = "A tool the agent has, so the suggestion can use it (repeatable; see `gz agents tools`)"
+        )]
+        tools: Vec<String>,
+    },
+    #[command(
+        about = "Run the draft on one message with every state-changing tool simulated",
+        long_about = "Run the draft on one message. Tools that would change anything are \
+validated but never executed; read-only tools run for real. Model usage is charged. \
+Teams can't be dry-run."
+    )]
+    DryRun {
+        #[arg(help = "Agent id or name")]
+        id: String,
+        #[arg(help = "Message (or @file, @- for stdin)")]
+        message: String,
+    },
+    #[command(
+        about = "Run a recorded run's input again, as a dry run unless --for-real",
+        long_about = "Run a recorded run's input again. By default it is a dry run on the \
+version that served the run: state-changing tools are validated, never executed. Model \
+usage is charged."
+    )]
+    Replay {
+        #[arg(help = "Agent id or name")]
+        id: String,
+        #[arg(help = "Run id, from `gz agents runs`")]
+        run: String,
+        #[arg(
+            long,
+            help = "Replay on the current draft instead of the run's version"
+        )]
+        current_draft: bool,
+        #[arg(
+            long,
+            help = "Execute tools for real; this repeats whatever the original run changed"
+        )]
+        for_real: bool,
+        #[arg(long, help = "Don't ask before a --for-real replay")]
+        yes: bool,
+    },
+    #[command(about = "Turn an agent's legacy external access token on or off")]
+    ExternalAccess {
+        #[command(subcommand)]
+        action: ExternalAccessAction,
+    },
+    #[command(about = "Customer-bound tokens that let outside clients call an agent")]
+    ClientTokens {
+        #[command(subcommand)]
+        action: ClientTokensAction,
+    },
 }
 
 // ---------- chat ----------
@@ -3163,6 +3286,497 @@ impl GrantScope {
 pub struct LogsArgs {
     #[command(subcommand)]
     pub action: LogsAction,
+}
+
+// ---------- agent alerts, versions, templates and external access ----------
+
+/// What an agent alert rule watches (agent builder lifecycle_schemas.py
+/// `AgentAlertRuleCreate.kind`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
+pub enum AlertKind {
+    /// The share of runs that failed in the window.
+    RunFailures,
+    /// US dollars spent in the window.
+    Spend,
+}
+
+impl AlertKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            AlertKind::RunFailures => "run_failures",
+            AlertKind::Spend => "spend",
+        }
+    }
+}
+
+#[derive(Subcommand, Debug)]
+pub enum AgentAlertsAction {
+    #[command(about = "List an agent's alert rules")]
+    List {
+        #[arg(help = "Agent id or name")]
+        id: String,
+    },
+    #[command(
+        about = "Add an alert rule",
+        long_about = "Add an alert rule. A fired alert goes to the agent's webhooks subscribed \
+to its event (alert.run_failures or alert.spend) and, with --email-to, by email."
+    )]
+    Create {
+        #[arg(help = "Agent id or name")]
+        id: String,
+        #[arg(long, value_enum, help = "What to watch")]
+        kind: AlertKind,
+        #[command(flatten)]
+        limits: AlertLimitArgs,
+        #[command(flatten)]
+        email: AlertEmailArgs,
+    },
+    #[command(about = "Change an alert rule; options left out keep their value")]
+    Edit {
+        #[arg(help = "Agent id or name")]
+        id: String,
+        #[arg(help = "Rule id, from `gz agents alerts list`")]
+        rule: String,
+        #[command(flatten)]
+        limits: AlertLimitEditArgs,
+        #[arg(long, conflicts_with = "disable", help = "Turn the rule on")]
+        enable: bool,
+        #[arg(long, help = "Turn the rule off")]
+        disable: bool,
+        #[command(flatten)]
+        email: AlertEmailEditArgs,
+    },
+    #[command(about = "Delete an alert rule")]
+    Delete {
+        #[arg(help = "Agent id or name")]
+        id: String,
+        rule: String,
+        #[arg(long, help = "Don't ask first")]
+        yes: bool,
+    },
+    #[command(
+        about = "Send a test of an alert's email to yourself only",
+        long_about = "Check an alert's email settings and send one test email to you only, \
+as the recipients would get it. Nothing is saved."
+    )]
+    TestEmail {
+        #[arg(help = "Agent id or name")]
+        id: String,
+        #[arg(
+            long = "email-to",
+            value_name = "ADDRESS|USER",
+            required = true,
+            help = "A recipient the alert would go to: an address or a Groundzero user name (repeatable)"
+        )]
+        to: Vec<String>,
+        #[arg(
+            long = "email-cc",
+            value_name = "ADDRESS|USER",
+            help = "A recipient copied (repeatable)"
+        )]
+        cc: Vec<String>,
+        #[arg(
+            long = "email-from",
+            value_name = "ADDRESS",
+            required = true,
+            help = "Verified sender address (see `gz agents alerts senders`)"
+        )]
+        from: String,
+    },
+    #[command(about = "Verified sender addresses and domains alert email may come from")]
+    Senders {
+        #[arg(help = "Agent id or name")]
+        id: String,
+    },
+    #[command(about = "Who governance alert emails come from and who is copied")]
+    GovernanceEmail {
+        #[arg(help = "Agent id or name")]
+        id: String,
+    },
+    #[command(
+        about = "Change governance alert email; options left out keep their value",
+        long_about = "Change governance alert email. The agent's accountable owner (from its \
+governance profile) receives it; --email-cc adds copies. Options left out keep their value."
+    )]
+    SetGovernanceEmail {
+        #[arg(help = "Agent id or name")]
+        id: String,
+        #[arg(long, conflicts_with = "off", help = "Send governance alert emails")]
+        on: bool,
+        #[arg(long, help = "Stop sending governance alert emails")]
+        off: bool,
+        #[arg(
+            long = "email-cc",
+            value_name = "ADDRESS|USER",
+            conflicts_with = "no_cc",
+            help = "Copy this recipient (repeatable; replaces the current copies)"
+        )]
+        cc: Vec<String>,
+        #[arg(long, help = "Copy no one")]
+        no_cc: bool,
+        #[arg(
+            long = "email-from",
+            value_name = "ADDRESS",
+            conflicts_with = "clear_email_from",
+            help = "Verified sender address (see `gz agents alerts senders`)"
+        )]
+        from: Option<String>,
+        #[arg(long, help = "Remove the sender (only while emails are off)")]
+        clear_email_from: bool,
+    },
+}
+
+/// Bounds of a new alert rule (agent builder `AgentAlertRuleCreate`).
+#[derive(Args, Debug)]
+pub struct AlertLimitArgs {
+    #[arg(
+        long,
+        value_name = "NUMBER",
+        help = "run-failures: a rate, 0.05 or 5% (at most 100%); spend: US dollars"
+    )]
+    pub threshold: String,
+    #[arg(
+        long,
+        value_name = "MINUTES",
+        default_value_t = 60,
+        value_parser = clap::value_parser!(u32).range(5..=10080),
+        help = "How far back each check looks (5 to 10080)"
+    )]
+    pub window_minutes: u32,
+    #[arg(
+        long,
+        default_value_t = 5,
+        value_parser = clap::value_parser!(u32).range(1..=100_000),
+        help = "Runs needed in the window before a failure rate counts"
+    )]
+    pub min_runs: u32,
+    #[arg(
+        long,
+        value_name = "MINUTES",
+        default_value_t = 60,
+        value_parser = clap::value_parser!(u32).range(5..=10080),
+        help = "Quiet time after the rule fires (5 to 10080)"
+    )]
+    pub cooldown_minutes: u32,
+}
+
+/// [`AlertLimitArgs`] for an edit: each one optional.
+#[derive(Args, Debug)]
+pub struct AlertLimitEditArgs {
+    #[arg(
+        long,
+        value_name = "NUMBER",
+        help = "run-failures: a rate, 0.05 or 5% (at most 100%); spend: US dollars"
+    )]
+    pub threshold: Option<String>,
+    #[arg(
+        long,
+        value_name = "MINUTES",
+        value_parser = clap::value_parser!(u32).range(5..=10080),
+        help = "How far back each check looks (5 to 10080)"
+    )]
+    pub window_minutes: Option<u32>,
+    #[arg(
+        long,
+        value_parser = clap::value_parser!(u32).range(1..=100_000),
+        help = "Runs needed in the window before a failure rate counts"
+    )]
+    pub min_runs: Option<u32>,
+    #[arg(
+        long,
+        value_name = "MINUTES",
+        value_parser = clap::value_parser!(u32).range(5..=10080),
+        help = "Quiet time after the rule fires (5 to 10080)"
+    )]
+    pub cooldown_minutes: Option<u32>,
+}
+
+/// Who a new rule's alert email goes to and comes from.
+#[derive(Args, Debug)]
+pub struct AlertEmailArgs {
+    #[arg(
+        long = "email-to",
+        value_name = "ADDRESS|USER",
+        help = "Email this recipient: an address or a Groundzero user name (repeatable; none = no email)"
+    )]
+    pub to: Vec<String>,
+    #[arg(
+        long = "email-cc",
+        value_name = "ADDRESS|USER",
+        requires = "to",
+        help = "Copy this recipient (repeatable)"
+    )]
+    pub cc: Vec<String>,
+    #[arg(
+        long = "email-from",
+        value_name = "ADDRESS",
+        requires = "to",
+        help = "Verified sender address, needed with --email-to (see `gz agents alerts senders`)"
+    )]
+    pub from: Option<String>,
+}
+
+/// Changes to a rule's alert email; left out keeps the stored value.
+#[derive(Args, Debug)]
+pub struct AlertEmailEditArgs {
+    #[arg(
+        long = "email-to",
+        value_name = "ADDRESS|USER",
+        conflicts_with = "no_email",
+        help = "Email this recipient (repeatable; replaces the current list)"
+    )]
+    pub to: Vec<String>,
+    #[arg(long, help = "Stop emailing this alert (clears To and Cc)")]
+    pub no_email: bool,
+    #[arg(
+        long = "email-cc",
+        value_name = "ADDRESS|USER",
+        conflicts_with_all = ["no_cc", "no_email"],
+        help = "Copy this recipient (repeatable; replaces the current list)"
+    )]
+    pub cc: Vec<String>,
+    #[arg(long, help = "Copy no one")]
+    pub no_cc: bool,
+    #[arg(
+        long = "email-from",
+        value_name = "ADDRESS",
+        conflicts_with = "clear_email_from",
+        help = "Verified sender address (see `gz agents alerts senders`)"
+    )]
+    pub from: Option<String>,
+    #[arg(long, help = "Remove the sender")]
+    pub clear_email_from: bool,
+}
+
+#[derive(Subcommand, Debug)]
+pub enum AgentVersionsAction {
+    #[command(about = "List saved versions, newest first (--limit, default 20, at most 100)")]
+    List {
+        #[arg(help = "Agent id or name")]
+        id: String,
+        #[arg(long, help = "Skip this many versions")]
+        offset: Option<u32>,
+    },
+    #[command(about = "Show one saved version's definition")]
+    Show {
+        #[arg(help = "Agent id or name")]
+        id: String,
+        #[arg(value_parser = clap::value_parser!(u32).range(1..))]
+        version: u32,
+    },
+    #[command(about = "What changed from a saved version to another, or to the current draft")]
+    Diff {
+        #[arg(help = "Agent id or name")]
+        id: String,
+        #[arg(value_parser = clap::value_parser!(u32).range(1..))]
+        version: u32,
+        #[arg(
+            long,
+            value_name = "VERSION",
+            value_parser = clap::value_parser!(u32).range(1..),
+            help = "Compare with this version (default: the current draft)"
+        )]
+        against: Option<u32>,
+    },
+    #[command(
+        about = "Save a past version as a new draft; it needs approval to go live",
+        long_about = "Save a past version as a new draft. The approved version keeps serving \
+until the new draft is approved and published."
+    )]
+    Restore {
+        #[arg(help = "Agent id or name")]
+        id: String,
+        #[arg(value_parser = clap::value_parser!(u32).range(1..))]
+        version: u32,
+        #[arg(
+            long,
+            value_name = "VERSION",
+            value_parser = clap::value_parser!(u32).range(1..),
+            help = "Refuse if the draft is no longer at this version (default: the version gz reads)"
+        )]
+        expected_version: Option<u32>,
+    },
+}
+
+#[derive(Subcommand, Debug)]
+pub enum AgentTemplatesAction {
+    #[command(about = "List starter templates")]
+    List,
+    #[command(about = "Show a template's instructions and tools")]
+    Show {
+        #[arg(help = "Template key, from `gz agents templates list`")]
+        key: String,
+    },
+    #[command(about = "Create a draft agent from a template")]
+    Create {
+        #[arg(help = "Template key, from `gz agents templates list`")]
+        key: String,
+        #[arg(long, help = "Agent name: a letter, then letters, digits, _ or -")]
+        name: String,
+        #[arg(long, help = "Description (default: the template's)")]
+        description: Option<String>,
+        #[arg(
+            long = "tag",
+            value_name = "KEY=VALUE",
+            help = "Tag the agent (repeatable), e.g. project-id=12"
+        )]
+        tags: Vec<String>,
+        #[arg(
+            long = "new-id",
+            value_name = "UUID",
+            help = "Id for the agent, so a retry can't make two (default: a new one)"
+        )]
+        new_id: Option<String>,
+    },
+}
+
+#[derive(Subcommand, Debug)]
+pub enum ExternalAccessAction {
+    #[command(about = "Whether external access is on, and since when")]
+    Status {
+        #[arg(help = "Agent id or name")]
+        id: String,
+    },
+    #[command(
+        about = "Turn external access on and show its token once",
+        long_about = "Turn external access on and show its token once. If it is already on, \
+this replaces the token and the old one stops working. Prefer `gz agents client-tokens`, \
+which gives each client its own token, limit and usage."
+    )]
+    Enable {
+        #[arg(help = "Agent id or name")]
+        id: String,
+        #[arg(
+            long,
+            value_name = "NAME",
+            help = "Groundzero Agent (GZAGENT) connection whose service account runs the agent"
+        )]
+        connection: String,
+        #[command(flatten)]
+        secret: SecretOutArgs,
+        #[arg(long, help = "Don't ask before replacing a token that is already on")]
+        yes: bool,
+    },
+    #[command(about = "Turn external access off; its token stops working")]
+    Disable {
+        #[arg(help = "Agent id or name")]
+        id: String,
+        #[arg(long, help = "Don't ask first")]
+        yes: bool,
+    },
+}
+
+#[derive(Subcommand, Debug)]
+pub enum ClientTokensAction {
+    #[command(about = "List client tokens with their usage (secrets are never shown)")]
+    List {
+        #[arg(help = "Agent id or name")]
+        id: String,
+        #[arg(
+            long,
+            value_name = "TIME",
+            help = "Usage from, ISO 8601 with offset, e.g. 2026-11-01T00:00:00Z"
+        )]
+        from: Option<String>,
+        #[arg(long, value_name = "TIME", help = "Usage until, ISO 8601 with offset")]
+        to: Option<String>,
+    },
+    #[command(about = "Create a client token and show its secret once")]
+    Create {
+        #[arg(help = "Agent id or name")]
+        id: String,
+        #[arg(
+            long,
+            value_name = "NAME",
+            help = "Groundzero Agent (GZAGENT) connection whose service account runs the agent"
+        )]
+        connection: String,
+        #[arg(long, help = "Token name, up to 100 characters")]
+        name: String,
+        #[arg(
+            long,
+            value_name = "REF",
+            help = "Your customer reference, recorded on every run: letters, digits and . _ : @ / -"
+        )]
+        customer: String,
+        #[arg(
+            long,
+            value_name = "TIME",
+            help = "Stop working at, ISO 8601 with offset, e.g. 2027-01-01T00:00:00Z"
+        )]
+        expires_at: Option<String>,
+        #[arg(
+            long,
+            value_name = "PER_MINUTE",
+            value_parser = clap::value_parser!(u32).range(1..=100_000),
+            help = "Requests per minute this token may make (default: the service's)"
+        )]
+        rate_limit: Option<u32>,
+        #[command(flatten)]
+        secret: SecretOutArgs,
+    },
+    #[command(about = "Change a client token's request limit")]
+    Edit {
+        #[arg(help = "Agent id or name")]
+        id: String,
+        #[arg(
+            value_name = "TOKEN",
+            help = "Token id, from `gz agents client-tokens list`"
+        )]
+        token_id: String,
+        #[arg(
+            long,
+            value_name = "PER_MINUTE",
+            required_unless_present = "default_rate_limit",
+            conflicts_with = "default_rate_limit",
+            value_parser = clap::value_parser!(u32).range(1..=100_000),
+            help = "Requests per minute this token may make"
+        )]
+        rate_limit: Option<u32>,
+        #[arg(long, help = "Use the service's default limit")]
+        default_rate_limit: bool,
+    },
+    #[command(
+        about = "Replace a client token's secret and show the new one once",
+        long_about = "Replace a client token's secret and show the new one once. The old \
+secret stops working; the token keeps its name, customer and usage history."
+    )]
+    Rotate {
+        #[arg(help = "Agent id or name")]
+        id: String,
+        #[arg(
+            value_name = "TOKEN",
+            help = "Token id, from `gz agents client-tokens list`"
+        )]
+        token_id: String,
+        #[command(flatten)]
+        secret: SecretOutArgs,
+        #[arg(long, help = "Don't ask first")]
+        yes: bool,
+    },
+    #[command(about = "Revoke a client token; its usage history is kept")]
+    Revoke {
+        #[arg(help = "Agent id or name")]
+        id: String,
+        #[arg(
+            value_name = "TOKEN",
+            help = "Token id, from `gz agents client-tokens list`"
+        )]
+        token_id: String,
+        #[arg(long, help = "Don't ask first")]
+        yes: bool,
+    },
+}
+
+/// Where a secret shown once goes.
+#[derive(Args, Debug)]
+pub struct SecretOutArgs {
+    #[arg(
+        long,
+        value_name = "FILE",
+        help = "Write the secret to this new file (readable only by you) instead of printing it"
+    )]
+    pub out: Option<std::path::PathBuf>,
 }
 
 #[derive(Subcommand, Debug)]

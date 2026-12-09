@@ -9,6 +9,10 @@ use crate::output::{self, OutputFormat};
 
 pub mod access_why;
 pub mod admin;
+pub mod agent_access;
+pub mod agent_alerts;
+pub mod agent_api;
+pub mod agent_versions;
 pub mod agents;
 pub mod approvals;
 pub mod apps;

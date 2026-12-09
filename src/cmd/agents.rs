@@ -7,6 +7,7 @@ use crate::cli::{AgentsAction, ChatAction, GrantScope};
 use crate::cmd::chat_continue;
 use crate::cmd::stream::{self, Outcome};
 use crate::cmd::sub_agents;
+use crate::cmd::{agent_access, agent_alerts, agent_versions};
 use crate::cmd::{new_uuid, read_text_arg, seg, Runtime};
 use crate::output::{self, OutputFormat};
 
@@ -292,6 +293,47 @@ pub async fn agents(rt: &Runtime, action: &AgentsAction) -> Result<()> {
             )
             .await
         }
+        AgentsAction::Alerts { action } => agent_alerts::run(rt, action).await,
+        AgentsAction::Versions { action } => agent_versions::versions(rt, action).await,
+        AgentsAction::Clone {
+            id,
+            name,
+            description,
+            from_version,
+            tags,
+            new_id,
+        } => {
+            let copy = agent_versions::NewAgent {
+                name,
+                description: description.as_deref(),
+                tags,
+                id: new_id.as_deref(),
+            };
+            agent_versions::clone(rt, id, &copy, *from_version).await
+        }
+        AgentsAction::Templates { action } => agent_versions::templates(rt, action).await,
+        AgentsAction::AssistInstructions {
+            goal,
+            instructions,
+            tools,
+        } => agent_versions::assist(rt, goal.as_deref(), instructions.as_deref(), tools).await,
+        AgentsAction::DryRun { id, message } => agent_versions::dry_run(rt, id, message).await,
+        AgentsAction::Replay {
+            id,
+            run,
+            current_draft,
+            for_real,
+            yes,
+        } => {
+            let options = agent_versions::ReplayOptions {
+                current_draft: *current_draft,
+                for_real: *for_real,
+                yes: *yes,
+            };
+            agent_versions::replay(rt, id, run, &options).await
+        }
+        AgentsAction::ExternalAccess { action } => agent_access::external_access(rt, action).await,
+        AgentsAction::ClientTokens { action } => agent_access::client_tokens(rt, action).await,
     }
 }
 
