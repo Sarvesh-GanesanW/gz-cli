@@ -21,7 +21,18 @@ pub fn provider_for(service: &str) -> Option<&'static str> {
         "files" => Some("filemanager"),
         "agents" => Some("gz-agent-builder-api"),
         "chat" | "auth" => Some("gz-chat"),
+        "flowprovider" => Some("flowprovider"),
         _ => None,
+    }
+}
+
+/// The path every route of a service sits under, for services whose routes
+/// are all versioned (flowUtils.js `getFlowProviderBaseUrl`: `.../v1`). A
+/// `--service` override is the whole base and carries it itself.
+fn api_prefix(service: &str) -> &'static str {
+    match service {
+        "flowprovider" => "/v1",
+        _ => "",
     }
 }
 
@@ -471,7 +482,7 @@ impl Resolved {
             }
         }
         if let Some(host) = self.host() {
-            return Ok(host);
+            return Ok(format!("{host}{}", api_prefix(service)));
         }
         if let Some(provider) = provider_for(service) {
             let client = self.client().with_context(|| {
@@ -480,7 +491,8 @@ impl Resolved {
                     self.profile_name
                 )
             })?;
-            return Ok(derive_base(&client, provider, &self.domain()));
+            let base = derive_base(&client, provider, &self.domain());
+            return Ok(format!("{base}{}", api_prefix(service)));
         }
         match self.profile.gateways.get(service) {
             Some(url) => Ok(url.clone()),
@@ -666,6 +678,7 @@ mod tests {
         assert_eq!(provider_for("agents"), Some("gz-agent-builder-api"));
         assert_eq!(provider_for("chat"), Some("gz-chat"));
         assert_eq!(provider_for("auth"), Some("gz-chat"));
+        assert_eq!(provider_for("flowprovider"), Some("flowprovider"));
         assert_eq!(provider_for("logs"), None);
         assert_eq!(provider_for("data"), None);
         assert_eq!(provider_for("mlops"), None);
@@ -686,6 +699,10 @@ mod tests {
             "https://dev-admin-lakehouseprovider.dev.api.groundzero.cloud"
         );
         assert!(resolved.base_for("data").is_err());
+        assert_eq!(
+            resolved.base_for("flowprovider").unwrap(),
+            "https://dev-admin-flowprovider.dev.api.groundzero.cloud/v1"
+        );
         config
             .profile_mut("p")
             .gateways
@@ -699,6 +716,10 @@ mod tests {
             None,
         );
         assert_eq!(with_host.base_for("data").unwrap(), "https://stub.test");
+        assert_eq!(
+            with_host.base_for("flowprovider").unwrap(),
+            "https://stub.test/v1"
+        );
         let bare = resolve(&Config::default(), Some("nope"), None, None);
         assert!(bare.base_for("etl").is_err());
     }

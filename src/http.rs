@@ -405,6 +405,47 @@ impl ApiClient {
         ))
     }
 
+    /// A JSON call like [`Self::request_json`], except that an answer with
+    /// one of the `expected` statuses and an `error` code comes back as a
+    /// [`CodedRefusal`], so the caller can say what to do next for that
+    /// code. Any other failure is logged and returned as usual.
+    pub async fn request_json_coded(
+        &self,
+        service: &str,
+        method: Method,
+        path: &str,
+        query: &[(String, String)],
+        body: Option<Value>,
+        expected: &[u16],
+    ) -> Result<std::result::Result<Value, CodedRefusal>> {
+        let url = self.url_for(service, path)?;
+        let _spinner = self.spinner(&format!("{method} {url}"));
+        let request = self
+            .json_request_builder(service, &method, path, &url, query, body, &[])
+            .await?;
+        let response = self
+            .send_expecting(request, &method, &url, false, expected)
+            .await?;
+        let status = response.status().as_u16();
+        let reply_headers = response.headers().clone();
+        let text = response.text().await.unwrap_or_default();
+        if response_is_success(status) {
+            return json_reply(&text, status, &reply_headers, &method, &url).map(Ok);
+        }
+        if let Some(refusal) = CodedRefusal::parse(status, &text) {
+            return Ok(Err(refusal));
+        }
+        Err(failure(
+            status,
+            &reply_headers,
+            &text,
+            &method,
+            &url,
+            None,
+            self.verbose,
+        ))
+    }
+
     /// The authed request for a JSON call, with its query, body and headers.
     #[allow(clippy::too_many_arguments)]
     async fn json_request_builder(
@@ -842,6 +883,37 @@ const REFUSALS: [u16; 2] = [CONFLICT, TOO_MANY_REQUESTS];
 pub struct Refusal {
     pub status: u16,
     pub code: String,
+}
+
+fn response_is_success(status: u16) -> bool {
+    (200..300).contains(&status)
+}
+
+/// A refusal the server explained with a code: the providers' error body
+/// `{"error", "message", "details"?}`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CodedRefusal {
+    pub status: u16,
+    pub code: String,
+    pub message: String,
+    pub details: Value,
+}
+
+impl CodedRefusal {
+    fn parse(status: u16, text: &str) -> Option<Self> {
+        let body: Value = serde_json::from_str(text).ok()?;
+        let code = body["error"].as_str()?.to_string();
+        let message = body["message"]
+            .as_str()
+            .map(str::to_string)
+            .unwrap_or_else(|| code.clone());
+        Some(Self {
+            status,
+            code,
+            message,
+            details: body["details"].clone(),
+        })
+    }
 }
 
 /// Whether a POST may be sent again: the chat service dedupes by request id.

@@ -20,6 +20,10 @@ pub(crate) const SERVICES: &[(&str, &str)] = &[
     ("files", "File manager"),
     ("agents", "Agent builder"),
     ("chat", "Chat"),
+    (
+        "flowprovider",
+        "Flow Builder: flows, runs, triggers, file feeds",
+    ),
     ("data", "Data provider gateway (Gen2: dataSource)"),
     ("mlops", "MLOps gateway"),
     ("etlprojects", "DE/ML projects gateway (Gen2: projects)"),
@@ -46,6 +50,9 @@ pub(crate) const SERVICES: &[(&str, &str)] = &[
 fn probe_path(service: &str) -> &'static str {
     match service {
         "lakehouse" | "agents" | "chat" | "auth" => "/health",
+        // Its base ends in /v1 and its health route sits outside it; the
+        // step-kind catalog is a cheap read every signed-in user may make.
+        "flowprovider" => "/step-kinds",
         _ => "/",
     }
 }

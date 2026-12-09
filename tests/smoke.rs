@@ -1119,34 +1119,6 @@ fn a_paused_agent_run_exits_non_zero_and_says_how_to_answer() {
 }
 
 #[test]
-fn flows_are_hidden_from_help() {
-    let out = gz().arg("--help").output().unwrap();
-    let text = String::from_utf8_lossy(&out.stdout);
-    assert!(!text.contains("Flow Builder"), "{text}");
-}
-
-#[test]
-fn a_missing_flows_api_points_at_teams() {
-    const REPLIES: &[(&str, &str, &str)] = &[(
-        "404 Not Found",
-        "application/json",
-        r#"{"detail":"Not Found"}"#,
-    )];
-    let (port, server) = serve_sequence(REPLIES);
-
-    let out = gz_against(port, "flows-404")
-        .args(["flows", "list"])
-        .output()
-        .unwrap();
-
-    server.join().unwrap();
-    assert!(!out.status.success());
-    let stderr = String::from_utf8_lossy(&out.stderr);
-    assert!(stderr.contains("team"), "{stderr}");
-    assert!(!stderr.contains("HTTP 404"), "{stderr}");
-}
-
-#[test]
 fn sub_agent_edits_send_the_version_they_read() {
     const REPLIES: &[(&str, &str, &str)] = &[
         (

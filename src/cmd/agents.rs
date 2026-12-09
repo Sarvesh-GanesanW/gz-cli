@@ -365,6 +365,7 @@ pub async fn agents(rt: &Runtime, action: &AgentsAction) -> Result<()> {
         }
         AgentsAction::ExternalAccess { action } => agent_access::external_access(rt, action).await,
         AgentsAction::ClientTokens { action } => agent_access::client_tokens(rt, action).await,
+        AgentsAction::Flows { id } => crate::cmd::flows::agent_flows(rt, id).await,
     }
 }
 

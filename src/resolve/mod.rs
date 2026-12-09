@@ -29,12 +29,14 @@ pub enum Kind {
     Workspace,
     SavedQuery,
     OntologyModel,
+    Flow,
+    FileFeed,
     /// Found by searching for the name; there is no list of every asset.
     LineageAsset,
 }
 
 impl Kind {
-    pub const ALL: [Kind; 15] = [
+    pub const ALL: [Kind; 17] = [
         Kind::Project,
         Kind::Job,
         Kind::Notebook,
@@ -49,6 +51,8 @@ impl Kind {
         Kind::Workspace,
         Kind::SavedQuery,
         Kind::OntologyModel,
+        Kind::Flow,
+        Kind::FileFeed,
         Kind::LineageAsset,
     ];
 
@@ -77,6 +81,8 @@ impl Kind {
             Kind::Workspace => "workspace",
             Kind::SavedQuery => "saved query",
             Kind::OntologyModel => "ontology model",
+            Kind::Flow => "flow",
+            Kind::FileFeed => "file feed",
             Kind::LineageAsset => "lineage asset",
         }
     }
@@ -98,6 +104,8 @@ impl Kind {
             Kind::Workspace => "gz workspaces list",
             Kind::SavedQuery => "gz sql saved list",
             Kind::OntologyModel => "gz jobs ontology list",
+            Kind::Flow => "gz flows list",
+            Kind::FileFeed => "gz flows feeds list",
             Kind::LineageAsset => "gz jobs lineage export",
         }
     }

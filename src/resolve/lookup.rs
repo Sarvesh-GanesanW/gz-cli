@@ -19,6 +19,9 @@
 //!   (iceberg provider saved_queries.py `get_iceberg_queries`)
 //! - ontology models `GET etl /etl/ontology/models?limit&offset` →
 //!   `{items: [{id, name}]}` (etl provider app.py `etlOntologyModelsHandler`, limit ≤ 100)
+//! - flows `GET flowprovider /flows` → `{items: [{flowId, name}]}`, file
+//!   feeds `GET /file-feeds` → `{items: [{feedId, name}]}` (flow provider
+//!   api.py `list_flows`, feeds/api.py `list_feeds`; flowUtils.js)
 
 use std::collections::{HashMap, HashSet};
 
@@ -27,7 +30,7 @@ use reqwest::Method;
 use serde_json::Value;
 
 use super::Kind;
-use crate::cmd::{jobs, seg, Runtime};
+use crate::cmd::{flow_api, jobs, seg, Runtime};
 use crate::impact::lookup::parallel;
 use crate::sql::session::Lakehouse;
 
@@ -190,6 +193,8 @@ async fn fetch(rt: &Runtime, kind: Kind) -> Result<Vec<Candidate>> {
         Kind::SavedQuery => rows_of(get(rt, "lakehouse", "/lakehouse/query", &[]).await?),
         Kind::Agent => paged(rt, "agents", "/v1/agents").await?,
         Kind::OntologyModel => paged(rt, "etl", "/etl/ontology/models").await?,
+        Kind::Flow => keyed(&get(rt, flow_api::SVC, "/flows", &[]).await?, "flowId"),
+        Kind::FileFeed => keyed(&get(rt, flow_api::SVC, "/file-feeds", &[]).await?, "feedId"),
         Kind::Compute => {
             let sizes = Lakehouse::new(rt.http.clone()).computes().await?;
             sizes
@@ -342,6 +347,20 @@ fn rows_in(reply: &Value) -> Vec<Value> {
         .find_map(Value::as_array)
         .cloned()
         .unwrap_or_default()
+}
+
+/// `(id, name)` of each `{items}` row whose id sits under `id_key`.
+fn keyed(reply: &Value, id_key: &str) -> Vec<(String, String)> {
+    rows_in(reply)
+        .iter()
+        .filter_map(|row| {
+            let id = row[id_key].as_i64()?;
+            Some((
+                id.to_string(),
+                row["name"].as_str().unwrap_or_default().to_string(),
+            ))
+        })
+        .collect()
 }
 
 fn rows_of(reply: Value) -> Vec<(String, String)> {

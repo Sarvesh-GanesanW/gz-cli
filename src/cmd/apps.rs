@@ -467,6 +467,9 @@ pub async fn schedules(rt: &Runtime, action: &SchedulesAction) -> Result<()> {
         }
         SchedulesAction::Executions => rt.get(SVC, "/schedule/executions", &[]).await,
         SchedulesAction::Email { action } => schedule_email(rt, action).await,
+        SchedulesAction::Flows { project } => {
+            crate::cmd::flow_triggers::list_schedules(rt, project).await
+        }
     }
 }
 

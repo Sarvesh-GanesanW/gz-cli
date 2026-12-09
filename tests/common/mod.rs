@@ -10,6 +10,9 @@ pub struct Recorded {
     pub method: String,
     pub target: String,
     pub body: Value,
+    /// The Authorization header, for routes that take a bearer token.
+    #[allow(dead_code)]
+    pub authorization: Option<String>,
 }
 
 pub fn read_request(stream: &mut TcpStream) -> Option<Recorded> {
@@ -46,6 +49,15 @@ pub fn read_request(stream: &mut TcpStream) -> Option<Recorded> {
         method: first.next()?.to_string(),
         target: first.next()?.to_string(),
         body: serde_json::from_slice(&raw[head_end..head_end + length]).unwrap_or(Value::Null),
+        authorization: header(&head, "authorization"),
+    })
+}
+
+fn header(head: &str, name: &str) -> Option<String> {
+    head.lines().find_map(|line| {
+        let (key, value) = line.split_once(':')?;
+        key.eq_ignore_ascii_case(name)
+            .then(|| value.trim().to_string())
     })
 }
 

@@ -1,939 +1,706 @@
-//! `gz flows`: Flow Builder flows in the agent builder (`/v1/flows`), the
-//! same API the web app's Flow Builder uses (ground-zero
-//! src/pages/Utils/flowUtils.js). Flows are defined in YAML or JSON files
-//! and run with a live per-step display; approval steps prompt here.
+//! `gz flows`: the Flow Builder, against its backend, the `flowprovider`
+//! service (see [`flow_api`]). This module holds the flows themselves and the
+//! catalogs; drafts and versions live in [`flow_draft`], runs and waits in
+//! [`flow_run`], triggers, backfills and schedules in [`flow_triggers`], and
+//! file feeds in [`flow_feeds`].
 
 use anyhow::{bail, Context, Result};
 use owo_colors::OwoColorize;
 use reqwest::Method;
 use serde_json::{json, Map, Value};
-use std::io::IsTerminal;
-use std::path::Path;
 
 use crate::cli::FlowsAction;
-use crate::cmd::flow_run::{self, compact, format_duration, Board};
-use crate::cmd::{confirm, new_uuid, prompt_line, read_data_arg, seg, Runtime};
+use crate::cmd::flow_api::{self, flow_path, problem_lines};
+use crate::cmd::{confirm, flow_draft, flow_feeds, flow_run, flow_triggers, seg, Runtime};
 use crate::output::{self, OutputFormat};
 
-const AGENTS: &str = "agents";
+/// `gz flows step-kinds --help`: what a draft's steps can carry beyond their
+/// kind's own settings (validation.py, flows/spend.py, README "Spend caps").
+pub const STEP_KINDS_HELP: &str = "\
+Every step is {id, kind, title, config, retry?, join?}:
+  retry   {maxAttempts, backoffSeconds}: try a failed step again (backoff doubles, at most 1h)
+  join    all (default) or any: how a step with several wires into it decides to run
+Settings are read from config; any key a kind does not list is a problem.
 
-/// Top-level fields a flow definition may carry (FlowCreate/FlowUpdate in
-/// gz-agent-builder schemas.py; the web app's COPY_FIELDS).
-const DEFINITION_FIELDS: &[&str] = &[
-    "name",
-    "description",
-    "projectId",
-    "tags",
-    "parameters",
-    "triggers",
-    "nodes",
-    "edges",
-    "output",
-    "layout",
-    "settings",
-];
+Steps worth knowing:
+  agent         Run an agent. sessionId continues a conversation: set it to an earlier
+                Agent step's {{ steps.<step>.output.sessionId }} and the agent remembers
+                that step's turns. Leave it out for a new conversation.
+  repeat_until  Run a flow round after round: flowId (the loop body), parameters (with
+                {{ round }} and {{ previous.<end step>.<field> }}), until (an If condition
+                over the run plus round and result), maxRounds (1-20).
+  for_each      Run a flow once per item: items, flowId, parameters ({{ item }}, {{ index }}),
+                maxParallel (1-20), onItemFailure (stop or continue).
+  sub_flow      Run another flow's live version and wait for it.
+  branch        If: condition {type: field, path, operator, value}, combined with
+                {type: all|any, conditions} or {type: not, condition}; ports true and false.
 
-/// A commented starting point for `gz flows init`.
-pub const EXAMPLE: &str = r#"# A Groundzero flow (the Flow Builder's format). Create it with:
-#   gz flows create -f flow.yaml
-# Then check it, submit it for approval, and run it:
-#   gz flows validate <id> · gz flows submit <id> · gz flows run <id> --param region=APAC
-name: invoice-review
-description: Extract invoices, have a team review them, and ask finance to sign off
-projectId: 1000                   # a DE/ML project id (gz projects list)
+A spend cap is not a step: put limits: {spendUsd: 25} at the top of the draft.
+It covers a run and every run it starts (Run flow, For each, Repeat until).";
 
-# Run parameters, as JSON Schema; steps read them as {{params.<name>}}.
+/// `gz flows draft --help`: the draft document and how gz keeps revisions.
+pub const DRAFT_HELP: &str = "\
+A draft is the Flow Builder's document, as YAML or JSON:
+  steps       [{id, kind, title, config, retry?, join?}]   kinds: gz flows step-kinds
+  wires       [{from, to, port?}]                        port defaults to the step's first
+  parameters  {name: default}                           steps read {{ parameters.name }}
+  runAs       {connection: <Groundzero Flows connection>} needed by schedules, webhooks, backfills
+  limits      {spendUsd: 25}                            spend cap for a run and its child runs
+  testPins    kept by gz flows draft pin/unpin
+Other keys (canvas groups, positions) are layout: kept, never read by the engine.
+
+Saving needs the revision you started from, so nobody's change is lost: a pulled
+file's first line records it (# gz flow draft · flow 12 · revision 3).
+
+Examples:
+  gz flows draft pull 12 && $EDITOR flow-12.yaml && gz flows draft push 12 -f flow-12.yaml
+  gz flows draft edit 12
+  gz flows draft validate -f flow.yaml";
+
+/// A starting draft for `gz flows init`: a test-friendly flow that shows the
+/// settings people ask about (agent sessions, Repeat until, spend caps).
+pub const EXAMPLE: &str = r#"# A Groundzero flow draft (the Flow Builder's document).
+# Check it:      gz flows draft validate -f flow.yaml
+# Create it:     gz flows create --project <id> --name invoice-review -f flow.yaml
+# Step kinds:    gz flows step-kinds   (gz flows step-kinds repeat_until for one)
+
+# runAs:                      # schedules, webhooks and backfills need a Groundzero Flows connection
+#   connection: Nightly runner
+limits:
+  spendUsd: 25                # spend cap in dollars for a run and every run it starts
 parameters:
-  properties:
-    region: {type: string, description: Which region to process}
-  required: [region]
+  region: EU                  # run parameters and their defaults: {{ parameters.region }}
 
-triggers:
-  - id: manual
-    type: trigger.manual
-
-# Steps. ids match ^[a-z][a-z0-9_]{0,39}$; `gz flows node-types` lists every type.
-nodes:
-  - id: extract
-    type: agent.invoke
-    title: Extract invoices
+steps:
+  - id: start
+    kind: manual_trigger
+    title: Run by hand
+  - id: draft
+    kind: agent
+    title: Draft the summary
     config:
-      agentId: 00000000-0000-0000-0000-000000000001   # gz agents list
-      input: "Extract this week's invoices for {{params.region}}"
+      agentId: 00000000-0000-4000-8000-000000000001   # gz agents list
+      message: "Summarise this week's invoices for {{ parameters.region }}"
+  - id: shorten
+    kind: agent
+    title: Shorten it in the same conversation
+    config:
+      agentId: 00000000-0000-4000-8000-000000000001
+      message: Shorten your summary to five lines
+      sessionId: "{{ steps.draft.output.sessionId }}"   # continues the draft step's session
   - id: review
-    type: agent.team
-    title: Review team
+    kind: repeat_until
+    title: Review until clean
     config:
-      mode: supervisor              # or handoff (members pass the task on)
-      members:
-        - {key: billing, agentId: 00000000-0000-0000-0000-000000000002, description: Checks amounts}
-        - {key: compliance, agentId: 00000000-0000-0000-0000-000000000003, description: Checks policy}
-      input: "{{nodes.extract.output}}"
-      maxMemberCalls: 6
-  - id: approve
-    type: people.approval
+      flowId: 1                 # the loop body: a published flow (gz flows list)
+      parameters:
+        round: "{{ round }}"
+      until:
+        type: field
+        path: result.check.outcome.clean
+        operator: eq
+        value: true
+      maxRounds: 5
+  - id: sign_off
+    kind: approval
     title: Finance sign-off
     config:
-      instructions: Approve posting these invoices
-  - id: post
-    type: platform.action
-    title: Post invoices
+      approvers: [ada]          # user names, or group:<name>
+      message: Post this week's invoice summary?
+      timeoutSeconds: 86400
+  - id: posted
+    kind: set_values
+    title: Mark as posted
     config:
-      tool: post_invoices
-      arguments: {region: "{{params.region}}"}
+      values:
+        summary: "{{ steps.shorten.output.answer }}"
 
-# Edges connect steps; an approval step's ports are ok, rejected, failed.
-edges:
-  - {id: e1, source: extract, target: review}
-  - {id: e2, source: review, target: approve}
-  - {id: e3, source: approve, sourcePort: ok, target: post}
+wires:
+  - {from: start, to: draft}
+  - {from: draft, to: shorten}
+  - {from: shorten, to: review}
+  - {from: review, to: sign_off, port: pass}
+  - {from: sign_off, to: posted, port: pass}
 "#;
 
-fn flow(id: &str, rest: &str) -> String {
-    format!("/v1/flows/{}{rest}", seg(id))
-}
-
-/// `/v1/flows` exists only on an unmerged agent builder branch; the deployed
-/// service answers FastAPI's bare 404 for every route under it.
-fn explain_missing_flows(error: anyhow::Error) -> anyhow::Error {
-    let text = error.to_string();
-    if text.contains("HTTP 404") && text.ends_with(": Not Found") {
-        anyhow::anyhow!(
-            "flows aren't available on this agent builder; build a team instead: \
-             gz agents create with a `team` definition, or gz agents add-sub-agent"
-        )
-    } else {
-        error
-    }
-}
+const LIST_COLUMNS: &[&str] = &[
+    "flowId",
+    "name",
+    "projectId",
+    "liveVersion",
+    "isPaused",
+    "owner",
+    "lastRunStatus",
+    "lastRunAt",
+    "nextFireAt",
+    "activeRuns",
+];
 
 pub async fn run(rt: &Runtime, action: &FlowsAction) -> Result<()> {
-    dispatch(rt, action).await.map_err(explain_missing_flows)
-}
-
-async fn dispatch(rt: &Runtime, action: &FlowsAction) -> Result<()> {
     match action {
-        FlowsAction::List {
+        FlowsAction::List { project, summary } => list(rt, project, *summary).await,
+        FlowsAction::Get { flow } => get(rt, *flow).await,
+        FlowsAction::Create {
             project,
-            search,
-            status,
+            name,
+            description,
+            file,
+            template,
         } => {
-            let mut query = Vec::new();
-            if let Some(project) = project {
-                query.push(("projectId".to_string(), project.to_string()));
-            }
-            if let Some(search) = search {
-                query.push(("search".to_string(), search.clone()));
-            }
-            if let Some(status) = status {
-                query.push(("status".to_string(), status.clone()));
-            }
-            let value = rt
-                .http
-                .request_json(AGENTS, Method::GET, "/v1/flows", &query, None)
-                .await?;
-            rt.show_columns(
-                &value,
-                &[
-                    "name",
-                    "id",
-                    "projectId",
-                    "version",
-                    "approvalStatus",
-                    "updatedAt",
-                ],
-            )
+            let draft = match (file, template) {
+                (Some(file), _) => Some(flow_draft::load(file)?.document),
+                (None, Some(template)) => Some(template_draft(rt, template).await?),
+                (None, None) => None,
+            };
+            create(rt, *project, name, description.as_deref(), draft).await
         }
-        FlowsAction::Get { id } => rt.get(AGENTS, &flow(id, ""), &[]).await,
-        FlowsAction::NodeTypes => {
-            let value = rt
-                .http
-                .request_json(AGENTS, Method::GET, "/v1/flows/node-types", &[], None)
-                .await?;
-            rt.show_columns(&value, &["type", "category", "title", "description"])
-        }
-        FlowsAction::Init { path, force } => init(path, *force),
-        FlowsAction::Create { file, project } => create(rt, file, *project).await,
-        FlowsAction::Update { id, file } => {
-            let mut definition = load_definition(file)?;
-            definition.remove("id");
-            rt.send(
-                AGENTS,
-                Method::PATCH,
-                &flow(id, ""),
-                Value::Object(definition),
+        FlowsAction::Update {
+            flow,
+            name,
+            description,
+            owner,
+            max_active_runs,
+        } => {
+            let mut changes = Map::new();
+            insert_some(&mut changes, "name", name.as_deref().map(Value::from));
+            insert_some(
+                &mut changes,
+                "description",
+                description.as_deref().map(Value::from),
+            );
+            insert_some(&mut changes, "owner", owner.as_deref().map(Value::from));
+            insert_some(
+                &mut changes,
+                "maxActiveRuns",
+                max_active_runs.map(Value::from),
+            );
+            if changes.is_empty() {
+                bail!(
+                    "nothing to change: pass --name, --description, --owner or --max-active-runs"
+                );
+            }
+            update(
+                rt,
+                *flow,
+                Value::Object(changes),
+                &format!("flow {flow} updated"),
             )
             .await
         }
-        FlowsAction::Delete { id, yes } => {
-            confirm(*yes, &format!("Delete flow {id} and its job?"))?;
-            rt.send_empty(AGENTS, Method::DELETE, &flow(id, "")).await
+        FlowsAction::Pause { flow } => {
+            let message = format!(
+                "flow {flow} paused; its triggers start no runs until `gz flows resume {flow}`"
+            );
+            update(rt, *flow, json!({"isPaused": true}), &message).await
         }
-        FlowsAction::Validate { target } => validate(rt, target).await,
-        FlowsAction::Versions { id } => {
-            let value = rt
-                .http
-                .request_json(AGENTS, Method::GET, &flow(id, "/versions"), &[], None)
-                .await?;
-            rt.show_columns(
-                &value,
-                &[
-                    "id",
-                    "agentVersion",
-                    "status",
-                    "requestedBy",
-                    "requestedAt",
-                    "reviewedBy",
-                    "reviewComment",
-                ],
-            )
-        }
-        FlowsAction::Submit { id, comment } => {
-            rt.send(
-                AGENTS,
-                Method::POST,
-                &flow(id, "/submit"),
-                json!({"comment": comment}),
+        FlowsAction::Resume { flow } => {
+            update(
+                rt,
+                *flow,
+                json!({"isPaused": false}),
+                &format!("flow {flow} resumed"),
             )
             .await
         }
-        FlowsAction::Decide {
-            id,
-            approval,
-            reject,
-            comment,
-        } => {
-            if *reject && comment.is_none() {
-                bail!("a rejection needs --comment explaining why");
-            }
-            let decision = if *reject { "rejected" } else { "approved" };
-            let path = flow(id, &format!("/approvals/{approval}/decision"));
-            rt.send(
-                AGENTS,
-                Method::POST,
-                &path,
-                json!({"decision": decision, "comment": comment}),
-            )
-            .await
-        }
-        FlowsAction::Run {
-            id,
-            params,
-            params_file,
-            latest,
-            background,
-        } => {
-            let parameters = run_parameters(params, params_file.as_deref())?;
-            start_run(rt, id, parameters, *latest, *background).await
-        }
-        FlowsAction::Resume {
-            id,
-            run,
-            approve,
-            reject,
-            comment,
-            background,
-        } => {
-            let responses = manual_responses(approve, reject, comment.as_deref())?;
-            resume(rt, id, run, responses, *background).await
-        }
-        FlowsAction::Runs { id } => {
-            let value = rt
-                .http
-                .request_json(AGENTS, Method::GET, &flow(id, "/runs"), &[], None)
-                .await?;
-            rt.show_columns(
-                &value,
-                &["runId", "id", "status", "mode", "startedAt", "finishedAt"],
+        FlowsAction::Delete { flow, yes } => {
+            confirm(
+                *yes,
+                &format!("Delete flow {flow} with its versions, triggers and run history?"),
+            )?;
+            flow_api::send(rt, Method::DELETE, &flow_path(*flow, ""), None).await?;
+            flow_api::done(
+                rt,
+                &format!("flow {flow} deleted"),
+                json!({"deleted": flow}),
             )
         }
-        FlowsAction::Show { id, run } => show_run(rt, id, run).await,
-        FlowsAction::Cancel { id, run } => {
-            let path = flow(id, &format!("/runs/{}/cancel", seg(run)));
-            rt.send_empty(AGENTS, Method::POST, &path).await
-        }
-        FlowsAction::Triggers { id } => {
-            let value = rt
-                .http
-                .request_json(AGENTS, Method::GET, &flow(id, "/triggers"), &[], None)
-                .await?;
-            rt.show_columns(
-                &value,
-                &[
-                    "id",
-                    "type",
-                    "title",
-                    "active",
-                    "nextFireAt",
-                    "lastFiredAt",
-                    "lastError",
-                ],
-            )
-        }
+        FlowsAction::Init {
+            path,
+            template,
+            force,
+        } => init(rt, path, template.as_deref(), *force).await,
+        FlowsAction::Templates => templates(rt).await,
+        FlowsAction::StepKinds { kind } => step_kinds(rt, kind.as_deref()).await,
+        FlowsAction::Draft { action } => flow_draft::draft(rt, action).await,
+        FlowsAction::Versions { action } => flow_draft::versions(rt, action).await,
+        FlowsAction::Run(args) => flow_run::start(rt, args).await,
+        FlowsAction::Runs { action } => flow_run::runs(rt, action).await,
+        FlowsAction::Waits { action } => flow_run::waits(rt, action).await,
+        FlowsAction::Triggers { action } => flow_triggers::triggers(rt, action).await,
+        FlowsAction::Backfills { action } => flow_triggers::backfills(rt, action).await,
+        FlowsAction::Cost { flow, file } => flow_draft::cost(rt, *flow, file.as_deref()).await,
+        FlowsAction::MailSenders { flow } => mail_senders(rt, *flow).await,
+        FlowsAction::ServiceAccount => service_account(rt).await,
+        FlowsAction::Feeds { action } => flow_feeds::feeds(rt, action).await,
     }
 }
 
-fn init(path: &str, force: bool) -> Result<()> {
-    let target = Path::new(path);
-    if target.exists() && !force {
-        bail!("{path} already exists; pass --force to overwrite it");
+fn insert_some(map: &mut Map<String, Value>, key: &str, value: Option<Value>) {
+    if let Some(value) = value {
+        map.insert(key.to_string(), value);
     }
-    std::fs::write(target, EXAMPLE).with_context(|| format!("cannot write {path}"))?;
-    output::success(&format!(
-        "wrote {path} · set projectId and the agent ids, then `gz flows create -f {path}`"
-    ));
-    Ok(())
 }
 
-/// Reads a flow definition from YAML or JSON (by extension, else whichever
-/// parses). Unknown top-level fields are refused here so a typo doesn't
-/// silently vanish on the server.
-pub fn load_definition(path: &str) -> Result<Map<String, Value>> {
-    let text = std::fs::read_to_string(path).with_context(|| format!("cannot read {path}"))?;
-    let lower = path.to_ascii_lowercase();
-    let value: Value = if lower.ends_with(".json") {
-        serde_json::from_str(&text).with_context(|| format!("{path} is not valid JSON"))?
-    } else if lower.ends_with(".yaml") || lower.ends_with(".yml") {
-        serde_yaml::from_str(&text).with_context(|| format!("{path} is not valid YAML"))?
-    } else {
-        serde_json::from_str(&text)
-            .or_else(|_| serde_yaml::from_str(&text))
-            .with_context(|| format!("{path} is neither JSON nor YAML"))?
-    };
-    let Value::Object(definition) = value else {
-        bail!("{path} must define a flow object (name, projectId, nodes, …)");
-    };
-    let unknown: Vec<&String> = definition
-        .keys()
-        .filter(|key| key.as_str() != "id" && !DEFINITION_FIELDS.contains(&key.as_str()))
-        .collect();
-    if !unknown.is_empty() {
-        bail!(
-            "{path}: unknown field(s) {}; a flow has {}",
-            unknown
-                .iter()
-                .map(|k| k.as_str())
-                .collect::<Vec<_>>()
-                .join(", "),
-            DEFINITION_FIELDS.join(", ")
+/// `projectId` once per project, as flowUtils.js `listFlows` sends them.
+pub fn project_query(projects: &[i64]) -> Vec<(String, String)> {
+    projects
+        .iter()
+        .map(|id| ("projectId".to_string(), id.to_string()))
+        .collect()
+}
+
+async fn list(rt: &Runtime, projects: &[i64], summary: bool) -> Result<()> {
+    let mut query = project_query(projects);
+    if summary {
+        query.push(("summary".to_string(), "true".to_string()));
+    }
+    let listed = flow_api::get(rt, "/flows", &query).await?;
+    if rt.format != OutputFormat::Table {
+        return rt.show(listed).await;
+    }
+    let items = listed["items"].as_array().cloned().unwrap_or_default();
+    if items.is_empty() {
+        output::info(
+            "no flows you may see · create one: gz flows create --project <id> --name <name>",
         );
-    }
-    Ok(definition)
-}
-
-/// The create body: a new UUID (as the web app generates), the project
-/// from `--project` or the file.
-fn create_body(mut definition: Map<String, Value>, project: Option<i64>) -> Result<Value> {
-    if let Some(project) = project {
-        definition.insert("projectId".to_string(), json!(project));
-    }
-    if !definition.get("projectId").is_some_and(Value::is_i64) {
-        bail!("set projectId in the file or pass --project <id> (see `gz projects list`)");
-    }
-    if !definition.get("name").is_some_and(Value::is_string) {
-        bail!("the flow needs a name");
-    }
-    definition
-        .entry("id".to_string())
-        .or_insert_with(|| json!(new_uuid()));
-    Ok(Value::Object(definition))
-}
-
-async fn create(rt: &Runtime, file: &str, project: Option<i64>) -> Result<()> {
-    let body = create_body(load_definition(file)?, project)?;
-    let created = rt
-        .http
-        .request_json(AGENTS, Method::POST, "/v1/flows", &[], Some(body))
-        .await?;
-    if rt.format != OutputFormat::Table {
-        return rt.show(created).await;
-    }
-    let id = created["id"].as_str().unwrap_or("?");
-    output::success(&format!(
-        "created flow {} ({id})",
-        created["name"].as_str().unwrap_or("")
-    ));
-    output::info(&format!(
-        "next: gz flows validate {id} · gz flows submit {id}"
-    ));
-    Ok(())
-}
-
-/// Validates a local file (sent as a draft) or a saved flow by id.
-async fn validate(rt: &Runtime, target: &str) -> Result<()> {
-    let definition = if Path::new(target).is_file() {
-        Value::Object(load_definition(target)?)
-    } else {
-        rt.http
-            .request_json(AGENTS, Method::GET, &flow(target, ""), &[], None)
-            .await?
-    };
-    let reply = rt
-        .http
-        .request_json(
-            AGENTS,
-            Method::POST,
-            "/v1/flows/validate",
-            &[],
-            Some(definition.clone()),
-        )
-        .await?;
-    if rt.format != OutputFormat::Table {
-        rt.show(reply.clone()).await?;
-    }
-    let errors = issue_lines(&reply["errors"], &definition);
-    let warnings = issue_lines(&reply["warnings"], &definition);
-    if rt.format == OutputFormat::Table {
-        for warning in &warnings {
-            output::warn(warning);
-        }
-    }
-    if reply["valid"].as_bool().unwrap_or(errors.is_empty()) && errors.is_empty() {
-        if rt.format == OutputFormat::Table {
-            output::success(&format!("{target} is valid"));
-        }
         return Ok(());
     }
-    bail!(
-        "{target} is not valid:\n{}",
-        errors
-            .iter()
-            .map(|line| format!("  ✗ {line}"))
-            .collect::<Vec<_>>()
-            .join("\n")
+    if !summary {
+        return rt.show_columns(&listed, LIST_COLUMNS);
+    }
+    let rows: Vec<Value> = items.iter().map(summary_row).collect();
+    flow_api::table(
+        rt,
+        rows,
+        &[
+            "flowId",
+            "name",
+            "projectId",
+            "liveVersion",
+            "isPaused",
+            "starts",
+            "nextRunAt",
+            "recent",
+            "needsYou",
+        ],
     )
 }
 
-/// One readable line per validation issue: the server's `path` with
-/// `nodes[2]` turned into the step's id, e.g. `step review: config.members[0].agentId: …`.
-pub fn issue_lines(issues: &Value, definition: &Value) -> Vec<String> {
-    issues
+/// The home view of one flow: what it is, its recent runs and what needs you.
+fn summary_row(flow: &Value) -> Value {
+    let recent: String = flow["lastRuns"]
         .as_array()
         .into_iter()
         .flatten()
-        .map(|issue| {
-            let message = ["message", "msg", "detail"]
-                .iter()
-                .find_map(|key| issue[key].as_str())
-                .unwrap_or("invalid");
-            let path = issue["path"].as_str().unwrap_or_default();
-            match readable_path(path, definition) {
-                Some(place) => format!("{place}: {message}"),
-                None => message.to_string(),
-            }
-        })
-        .collect()
+        .map(|run| run_mark(run["status"].as_str().unwrap_or_default()))
+        .collect();
+    let failed = flow["needsYou"]["failedNotRerun"].as_u64().unwrap_or(0);
+    let waits = flow["needsYou"]["waitsYouCanAnswer"].as_u64().unwrap_or(0);
+    let mut needs = Vec::new();
+    if failed > 0 {
+        needs.push(format!("{failed} failed"));
+    }
+    if waits > 0 {
+        needs.push(format!("{waits} to approve"));
+    }
+    json!({
+        "flowId": flow["flowId"],
+        "name": flow["name"],
+        "projectId": flow["projectId"],
+        "liveVersion": flow["liveVersion"],
+        "isPaused": flow["isPaused"],
+        "starts": join_strings(&flow["triggerKinds"]),
+        "nextRunAt": flow["nextRunAt"],
+        "recent": (!recent.is_empty()).then_some(recent),
+        "needsYou": (!needs.is_empty()).then(|| needs.join(", ")),
+    })
 }
 
-fn readable_path(path: &str, definition: &Value) -> Option<String> {
-    if path.is_empty() {
-        return None;
+/// One character per run, newest first, as the home's run strip.
+fn run_mark(status: &str) -> char {
+    match status {
+        "succeeded" => '✓',
+        "failed" => '✗',
+        "cancelled" => '–',
+        "waiting" => '⏸',
+        _ => '·',
     }
-    for (list, noun) in [
-        ("nodes", "step"),
-        ("triggers", "trigger"),
-        ("edges", "edge"),
-    ] {
-        let Some(rest) = path.strip_prefix(&format!("{list}[")) else {
-            continue;
-        };
-        let (index, tail) = rest.split_once(']')?;
-        let item = &definition[list][index.parse::<usize>().ok()?];
-        let name = item["id"]
-            .as_str()
-            .map(str::to_string)
-            .unwrap_or_else(|| format!("#{}", index.parse::<usize>().unwrap_or(0) + 1));
-        let tail = tail.trim_start_matches('.');
-        return Some(if tail.is_empty() {
-            format!("{noun} {name}")
-        } else {
-            format!("{noun} {name}: {tail}")
-        });
-    }
-    Some(path.to_string())
 }
 
-/// `--param key=value` (values parse as JSON when they can: numbers,
-/// booleans, lists) merged over `--params @file.json`.
-pub fn run_parameters(params: &[String], file: Option<&str>) -> Result<Value> {
-    let mut parameters = match read_data_arg(file)? {
-        Some(Value::Object(map)) => map,
-        Some(_) => bail!("--params must be a JSON object of parameter values"),
-        None => Map::new(),
-    };
-    for item in params {
-        let (key, raw) = item
-            .split_once('=')
-            .with_context(|| format!("--param must be name=value, got '{item}'"))?;
-        let value = serde_json::from_str(raw).unwrap_or_else(|_| json!(raw));
-        parameters.insert(key.trim().to_string(), value);
-    }
-    Ok(Value::Object(parameters))
+fn join_strings(list: &Value) -> Option<String> {
+    let parts: Vec<&str> = list.as_array()?.iter().filter_map(Value::as_str).collect();
+    (!parts.is_empty()).then(|| parts.join(", "))
 }
 
-async fn start_run(
-    rt: &Runtime,
-    id: &str,
-    parameters: Value,
-    latest: bool,
-    background: bool,
-) -> Result<()> {
-    let version = if latest { "latest" } else { "approved" };
-    let body = json!({"parameters": parameters, "version": version, "background": true});
-    let started = rt
-        .http
-        .request_json(AGENTS, Method::POST, &flow(id, "/runs"), &[], Some(body))
-        .await?;
-    let run_id = started["runId"]
-        .as_str()
-        .context("the flow did not return a run id")?
-        .to_string();
-    if background {
-        return print_background(rt, id, &run_id, started).await;
-    }
-    let definition = rt
-        .http
-        .request_json(AGENTS, Method::GET, &flow(id, ""), &[], None)
-        .await
-        .unwrap_or(Value::Null);
-    if rt.format == OutputFormat::Table && !rt.quiet {
-        let name = definition["name"].as_str().unwrap_or(id);
-        eprintln!("{}", format!("● {name} · run {run_id} · {version}").bold());
-    }
-    drive(rt, id, &run_id, Board::for_flow(&definition)).await
-}
-
-async fn print_background(rt: &Runtime, id: &str, run_id: &str, started: Value) -> Result<()> {
+async fn get(rt: &Runtime, flow: i64) -> Result<()> {
+    let found = flow_api::get(rt, &flow_path(flow, ""), &[]).await?;
     if rt.format != OutputFormat::Table {
-        return rt.show(started).await;
+        return rt.show(found).await;
     }
-    println!("{run_id}");
+    let steps = json!(found["draft"]["steps"].as_array().map_or(0, Vec::len));
+    let draft = &found["draft"];
+    println!(
+        "{}",
+        format!(
+            "flow {flow} · {}",
+            found["name"].as_str().unwrap_or_default()
+        )
+        .bold()
+    );
+    flow_api::record(&[
+        ("description", &found["description"]),
+        ("project", &found["projectId"]),
+        ("owner", &found["owner"]),
+        ("live version", &found["liveVersion"]),
+        ("paused", &found["isPaused"]),
+        ("max active runs", &found["maxActiveRuns"]),
+        ("draft revision", &found["draftRevision"]),
+        ("draft steps", &steps),
+        ("runs as", &draft["runAs"]["connection"]),
+        ("spend cap (USD)", &draft["limits"]["spendUsd"]),
+        ("updated by", &found["updatedBy"]),
+        ("updated at", &found["updatedAt"]),
+    ]);
+    print_problems(&found["problems"]);
     output::info(&format!(
-        "check it: gz flows show {id} {run_id} · cancel: gz flows cancel {id} {run_id}"
+        "draft: gz flows draft pull {flow} · runs: gz flows runs list {flow} · triggers: gz flows triggers list {flow}"
     ));
     Ok(())
 }
 
-/// Follows a run segment by segment. A segment that stops for approvals is
-/// answered here when a person is at the terminal (each answer starts a new
-/// segment, as in the web app's run view), else explained.
-async fn drive(rt: &Runtime, id: &str, run_id: &str, mut board: Board) -> Result<()> {
-    let mut segment = run_id.to_string();
-    loop {
-        let end = flow_run::follow_segment(rt, id, &segment, &mut board).await?;
-        match end.status.as_deref() {
-            Some("interrupted") => {
-                let interrupts = pending_interrupts(rt, id, &segment, end.interrupts).await?;
-                let can_ask = rt.format == OutputFormat::Table && std::io::stdin().is_terminal();
-                if !can_ask || interrupts.is_empty() {
-                    explain_pause(id, &segment, &interrupts);
-                    bail!("run {segment} is waiting for approval");
-                }
-                let responses = ask_approvals(&interrupts)?;
-                let resumed = resume_request(rt, id, &segment, responses).await?;
-                segment = resumed;
-            }
-            Some("failed") => bail!(
-                "flow run {segment} failed: {}",
-                end.error
-                    .unwrap_or_else(|| "see `gz flows show`".to_string())
-            ),
-            Some("cancelled") => bail!("flow run {segment} was cancelled"),
-            _ => {
-                print_result(rt, &board, end.result.as_ref());
-                return Ok(());
-            }
-        }
-    }
-}
-
-/// The paused segment's interrupts; the stream normally carries them, the
-/// run view is the fallback.
-async fn pending_interrupts(
-    rt: &Runtime,
-    id: &str,
-    run_id: &str,
-    streamed: Vec<Value>,
-) -> Result<Vec<Value>> {
-    if !streamed.is_empty() {
-        return Ok(streamed);
-    }
-    let view = rt
-        .http
-        .request_json(
-            AGENTS,
-            Method::GET,
-            &flow(id, &format!("/runs/{}", seg(run_id))),
-            &[],
-            None,
-        )
-        .await?;
-    Ok(view["pendingInterrupts"]
-        .as_array()
-        .cloned()
-        .unwrap_or_default())
-}
-
-fn explain_pause(id: &str, run_id: &str, interrupts: &[Value]) {
-    output::warn("the run paused for approval:");
-    for interrupt in interrupts {
-        eprintln!("  · {}", interrupt_summary(interrupt));
-        let iid = interrupt["id"].as_str().unwrap_or("?");
-        eprintln!(
-            "    gz flows resume {id} {run_id} --approve '{iid}'   (or --reject '{iid}' --comment …)"
-        );
-    }
-}
-
-fn interrupt_summary(interrupt: &Value) -> String {
-    let title = interrupt["title"]
-        .as_str()
-        .or(interrupt["nodeId"].as_str())
-        .unwrap_or("approval");
-    let reason = interrupt["reason"].as_str().unwrap_or_default();
-    match interrupt["toolName"].as_str() {
-        Some(tool) => format!("{title}: {tool} — {reason}"),
-        None if reason.is_empty() => title.to_string(),
-        None => format!("{title}: {reason}"),
-    }
-}
-
-/// Asks once per pending approval; anything but yes is a refusal.
-fn ask_approvals(interrupts: &[Value]) -> Result<Vec<Value>> {
-    let mut responses = Vec::new();
-    for interrupt in interrupts {
-        eprintln!();
-        eprintln!(
-            "{} {}",
-            "?".yellow().bold(),
-            interrupt_summary(interrupt).bold()
-        );
-        if let Some(preview) = preview_text(&interrupt["inputPreview"]) {
-            for line in preview.lines().take(12) {
-                eprintln!("  {}", line.dimmed());
-            }
-        }
-        let answer = prompt_line("  approve [y] · reject [n] · reject with a note [c] › ")?;
-        let comment = match answer.to_ascii_lowercase().as_str() {
-            "c" => Some(prompt_line("  note for the run › ")?),
-            _ => None,
-        };
-        let approved = matches!(answer.to_ascii_lowercase().as_str(), "y" | "yes");
-        responses.push(response(interrupt, approved, comment));
-    }
-    Ok(responses)
-}
-
-fn preview_text(preview: &Value) -> Option<String> {
-    match preview {
-        Value::Null => None,
-        Value::Object(map) if map.is_empty() => None,
-        Value::String(text) if text.is_empty() => None,
-        Value::String(text) => Some(text.clone()),
-        other => serde_json::to_string_pretty(other).ok(),
-    }
-}
-
-/// One `interruptResponses` entry. Approval steps are rejected; tool
-/// approvals are denied (both refuse; the engine reports them differently).
-pub fn response(interrupt: &Value, approved: bool, comment: Option<String>) -> Value {
-    let refusal = if interrupt["name"].as_str() == Some("orchestration_approval") {
-        "rejected"
-    } else {
-        "denied"
-    };
-    let mut entry = json!({
-        "interruptId": interrupt["id"],
-        "decision": if approved { "approved" } else { refusal },
-    });
-    if let Some(comment) = comment.filter(|c| !c.trim().is_empty()) {
-        entry["comment"] = json!(comment);
-    }
-    entry
-}
-
-fn manual_responses(
-    approve: &[String],
-    reject: &[String],
-    comment: Option<&str>,
-) -> Result<Vec<Value>> {
-    if approve.is_empty() && reject.is_empty() {
-        bail!("pass --approve <interrupt-id> or --reject <interrupt-id> (see `gz flows show`)");
-    }
-    let mut responses: Vec<Value> = approve
-        .iter()
-        .map(|id| json!({"interruptId": id, "decision": "approved"}))
-        .collect();
-    responses.extend(reject.iter().map(|id| {
-        let mut entry = json!({"interruptId": id, "decision": "rejected"});
-        if let Some(comment) = comment {
-            entry["comment"] = json!(comment);
-        }
-        entry
-    }));
-    Ok(responses)
-}
-
-/// Posts the decisions to the paused segment; returns the new segment's run id.
-async fn resume_request(
-    rt: &Runtime,
-    id: &str,
-    run_id: &str,
-    responses: Vec<Value>,
-) -> Result<String> {
-    let body = json!({"interruptResponses": responses, "background": true});
-    let path = flow(id, &format!("/runs/{}/resume", seg(run_id)));
-    let resumed = rt
-        .http
-        .request_json(AGENTS, Method::POST, &path, &[], Some(body))
-        .await?;
-    Ok(resumed["runId"].as_str().unwrap_or(run_id).to_string())
-}
-
-async fn resume(
-    rt: &Runtime,
-    id: &str,
-    run: &str,
-    responses: Vec<Value>,
-    background: bool,
-) -> Result<()> {
-    let segment = resume_request(rt, id, run, responses).await?;
-    if background {
-        return print_background(rt, id, &segment, json!({"runId": segment})).await;
-    }
-    let definition = rt
-        .http
-        .request_json(AGENTS, Method::GET, &flow(id, ""), &[], None)
-        .await
-        .unwrap_or(Value::Null);
-    drive(rt, id, &segment, Board::for_flow(&definition)).await
-}
-
-fn print_result(rt: &Runtime, board: &Board, result: Option<&Value>) {
-    if rt.format != OutputFormat::Table {
+/// Lists a draft's problems as warnings; nothing when it has none.
+pub fn print_problems(problems: &Value) {
+    let lines = problem_lines(problems);
+    if lines.is_empty() {
         return;
     }
-    if let Some(result) = result {
-        let text = result["text"]
-            .as_str()
-            .or(result["output"].as_str())
-            .or(result.as_str())
-            .map(str::to_string)
-            .unwrap_or_else(|| serde_json::to_string_pretty(result).unwrap_or_default());
-        if !text.trim().is_empty() {
-            println!("{}", text.trim_end());
-        }
+    output::warn(&format!(
+        "the draft has {} problem{} to fix before it can publish:",
+        lines.len(),
+        if lines.len() == 1 { "" } else { "s" }
+    ));
+    for line in lines {
+        eprintln!("  · {line}");
     }
-    let mut summary = vec!["✓ flow completed".to_string()];
-    if let Some((input, output_tokens, cost)) = board.totals {
-        if input + output_tokens > 0 {
-            summary.push(format!(
-                "↑{} ↓{} tokens",
-                compact(input),
-                compact(output_tokens)
-            ));
-        }
-        if let Some(cost) = cost.filter(|c| *c > 0.0) {
-            summary.push(format!("${cost:.4}"));
-        }
-    }
-    eprintln!("{}", summary.join(" · ").green());
 }
 
-async fn show_run(rt: &Runtime, id: &str, run: &str) -> Result<()> {
-    let view = rt
-        .http
-        .request_json(
-            AGENTS,
-            Method::GET,
-            &flow(id, &format!("/runs/{}", seg(run))),
-            &[],
-            None,
-        )
-        .await?;
+async fn create(
+    rt: &Runtime,
+    project: i64,
+    name: &str,
+    description: Option<&str>,
+    draft: Option<Value>,
+) -> Result<()> {
+    let mut body = json!({"projectId": project, "name": name});
+    if let Some(description) = description {
+        body["description"] = json!(description);
+    }
+    if let Some(draft) = draft {
+        body["draft"] = draft;
+    }
+    let created = flow_api::send(rt, Method::POST, "/flows", Some(body)).await?;
     if rt.format != OutputFormat::Table {
-        return rt.show(view).await;
+        return rt.show(created).await;
     }
-    let status = view["status"].as_str().unwrap_or("unknown");
-    println!(
-        "{} {}",
-        format!("run {run}").bold(),
-        output::dim(&format!("· {status}"))
-    );
-    if let Some(error) = view["error"]["message"]
-        .as_str()
-        .or(view["error"]["code"].as_str())
-    {
-        output::warn(error);
+    let id = created["flowId"]
+        .as_i64()
+        .context("the flow service returned no flowId")?;
+    output::success(&format!("created flow {id} ({name})"));
+    print_problems(&created["problems"]);
+    output::info(&format!(
+        "next: gz flows draft edit {id} · test it: gz flows run {id} --test · publish: gz flows versions publish {id}"
+    ));
+    Ok(())
+}
+
+async fn update(rt: &Runtime, flow: i64, changes: Value, message: &str) -> Result<()> {
+    let changed = flow_api::send(rt, Method::PATCH, &flow_path(flow, ""), Some(changes)).await?;
+    flow_api::done(rt, message, changed)
+}
+
+async fn template_list(rt: &Runtime) -> Result<Vec<Value>> {
+    let listed = flow_api::get(rt, "/flow-templates", &[]).await?;
+    Ok(listed["items"].as_array().cloned().unwrap_or_default())
+}
+
+/// A template's draft, by its id.
+async fn template_draft(rt: &Runtime, id: &str) -> Result<Value> {
+    let templates = template_list(rt).await?;
+    let Some(template) = templates.iter().find(|t| t["id"].as_str() == Some(id)) else {
+        let ids: Vec<&str> = templates.iter().filter_map(|t| t["id"].as_str()).collect();
+        bail!(
+            "no template '{id}'; the templates are {} (gz flows templates)",
+            ids.join(", ")
+        );
+    };
+    Ok(template["draft"].clone())
+}
+
+async fn templates(rt: &Runtime) -> Result<()> {
+    let listed = flow_api::get(rt, "/flow-templates", &[]).await?;
+    if rt.format != OutputFormat::Table {
+        return rt.show(listed).await;
     }
-    output::print_value(&Value::Array(step_rows(&view)), rt.format, rt.limit)?;
-    let pending = view["pendingInterrupts"]
+    let rows: Vec<Value> = listed["items"]
         .as_array()
-        .cloned()
-        .unwrap_or_default();
-    if !pending.is_empty() {
-        let active = view["activeRunId"].as_str().unwrap_or(run);
-        explain_pause(id, active, &pending);
+        .into_iter()
+        .flatten()
+        .map(|t| {
+            json!({
+                "id": t["id"],
+                "title": t["title"],
+                "steps": join_strings(&t["stepKinds"]),
+                "toFill": join_strings(&t["toFill"]),
+                "description": t["description"],
+            })
+        })
+        .collect();
+    flow_api::table(rt, rows, &["id", "title", "steps", "toFill", "description"])?;
+    output::info("start from one: gz flows create --project <id> --name <name> --template <id>");
+    Ok(())
+}
+
+async fn init(rt: &Runtime, path: &str, template: Option<&str>, force: bool) -> Result<()> {
+    let text = match template {
+        Some(id) => flow_draft::draft_text(&template_draft(rt, id).await?, None)?,
+        None => EXAMPLE.to_string(),
+    };
+    flow_draft::write_new_file(path, &text, force)?;
+    output::success(&format!(
+        "wrote {path} · check it: gz flows draft validate -f {path} · create: gz flows create --project <id> --name <name> -f {path}"
+    ));
+    Ok(())
+}
+
+async fn step_kinds(rt: &Runtime, kind: Option<&str>) -> Result<()> {
+    let listed = flow_api::get(rt, "/step-kinds", &[]).await?;
+    let items = listed["items"].as_array().cloned().unwrap_or_default();
+    let Some(kind) = kind else {
+        if rt.format != OutputFormat::Table {
+            return rt.show(listed).await;
+        }
+        let rows: Vec<Value> = items.iter().map(kind_row).collect();
+        flow_api::table(
+            rt,
+            rows,
+            &["kind", "title", "ports", "trigger", "inTest", "about"],
+        )?;
+        output::info("one kind's settings: gz flows step-kinds <kind> · draft fields: gz flows step-kinds --help");
+        return Ok(());
+    };
+    let Some(found) = items
+        .iter()
+        .find(|item| item["kind"].as_str() == Some(kind))
+    else {
+        bail!("no step kind '{kind}'; list them with gz flows step-kinds");
+    };
+    if rt.format != OutputFormat::Table {
+        return rt.show(found.clone()).await;
+    }
+    let ports = if found["portsFrom"].as_str() == Some("cases") {
+        "one per case's port, then default".to_string()
+    } else {
+        join_strings(&found["ports"]).unwrap_or_else(|| "none (ends the run)".to_string())
+    };
+    println!("{} ({kind})", found["title"].as_str().unwrap_or(kind));
+    println!("  {}", found["about"].as_str().unwrap_or_default());
+    println!("  ports      {ports}");
+    println!("  in a test  {}", test_policy(found["testPolicy"].as_str()));
+    println!(
+        "  settings   {}",
+        join_strings(&found["settings"]).unwrap_or_else(|| "none".to_string())
+    );
+    let needs: Vec<&str> = found["emptyConfigProblems"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .collect();
+    if !needs.is_empty() {
+        println!("  an empty one still needs:");
+        for need in needs {
+            println!("    · {need}");
+        }
     }
     Ok(())
 }
 
-/// One row per step execution: status, duration, tokens, cost, error.
-pub fn step_rows(view: &Value) -> Vec<Value> {
-    let mut executions = view["nodeExecutions"]
+fn kind_row(kind: &Value) -> Value {
+    json!({
+        "kind": kind["kind"],
+        "title": kind["title"],
+        "ports": if kind["portsFrom"].as_str() == Some("cases") {
+            Some("cases, default".to_string())
+        } else {
+            join_strings(&kind["ports"])
+        },
+        "trigger": kind["isTrigger"],
+        "inTest": kind["testPolicy"],
+        "about": kind["about"],
+    })
+}
+
+/// What a kind does in a draft test (flows/test_mode.py `TestPolicy`).
+fn test_policy(policy: Option<&str>) -> &'static str {
+    match policy {
+        Some("runs") => "runs as usual",
+        Some("adapts") => "runs, changed so it touches nothing outside (see gz flows run --help)",
+        Some("notRun") => "not run; name it in --allow-real-run to run it for real",
+        _ => "unknown",
+    }
+}
+
+async fn mail_senders(rt: &Runtime, flow: i64) -> Result<()> {
+    let senders = flow_api::get(rt, &flow_path(flow, "/mail-senders"), &[]).await?;
+    if rt.format != OutputFormat::Table {
+        return rt.show(senders).await;
+    }
+    if senders["listAvailable"].as_bool() == Some(false) {
+        output::info("the site's senders can't be listed here; type the sender's address in the step's `from`");
+        return Ok(());
+    }
+    let listed = senders["senders"].as_array().map_or(0, Vec::len);
+    if listed > 0 {
+        rt.show_columns(
+            &json!({"items": senders["senders"]}),
+            &["email", "verified"],
+        )?;
+    }
+    if let Some(domains) = join_strings(&senders["domains"]) {
+        println!("verified domains: {domains}");
+    }
+    if listed == 0 && senders["domains"].as_array().is_none_or(Vec::is_empty) {
+        output::info("no verified senders on this site yet; an administrator verifies them in the admin console");
+    }
+    Ok(())
+}
+
+async fn service_account(rt: &Runtime) -> Result<()> {
+    let answer = flow_api::get(rt, "/service-account", &[]).await?;
+    if rt.format != OutputFormat::Table {
+        return rt.show(answer).await;
+    }
+    if answer["isServiceAccount"].as_bool() == Some(true) {
+        println!("yes: you sign in as a Groundzero Flows connection's account");
+    } else {
+        println!("no: you are not a Groundzero Flows connection's account");
+    }
+    Ok(())
+}
+
+/// `gz agents flows <agent>`: the flows that use an agent, as its page lists them.
+pub async fn agent_flows(rt: &Runtime, agent: &str) -> Result<()> {
+    let path = format!("/agents/{}/flows", seg(agent));
+    let answer = flow_api::get(rt, &path, &[]).await?;
+    if rt.format != OutputFormat::Table {
+        return rt.show(answer).await;
+    }
+    let hidden = answer["hiddenCount"].as_u64().unwrap_or(0);
+    let rows: Vec<Value> = answer["flows"]
         .as_array()
-        .cloned()
-        .unwrap_or_default();
-    executions.sort_by_key(|e| e["sequence"].as_u64().unwrap_or(0));
-    executions
-        .iter()
-        .map(|execution| {
-            let tokens = (
-                execution["inputTokens"].as_u64().unwrap_or(0),
-                execution["outputTokens"].as_u64().unwrap_or(0),
-            );
-            let mut step = execution["nodeId"].as_str().unwrap_or("?").to_string();
-            if let Some(member) = execution["memberKey"].as_str() {
-                step.push_str(&format!(" · {member}"));
-            }
+        .into_iter()
+        .flatten()
+        .map(|flow| {
+            let steps: Vec<String> = flow["steps"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .map(|step| {
+                    step["title"]
+                        .as_str()
+                        .or(step["key"].as_str())
+                        .unwrap_or("?")
+                        .to_string()
+                })
+                .collect();
+            let used_in = match (flow["inLive"].as_bool(), flow["inDraft"].as_bool()) {
+                (Some(true), Some(true)) => "live, draft",
+                (Some(true), _) => "live",
+                _ => "draft",
+            };
             json!({
-                "step": step,
-                "type": execution["nodeType"],
-                "status": execution["status"],
-                "attempt": execution["attempt"],
-                "duration": execution["durationMs"].as_u64().map(format_duration),
-                "tokens": (tokens.0 + tokens.1 > 0)
-                    .then(|| format!("↑{} ↓{}", compact(tokens.0), compact(tokens.1))),
-                "cost": execution["totalCostUsd"],
-                "error": execution["error"]["message"].as_str().or(execution["error"]["code"].as_str()),
+                "flowId": flow["flowId"],
+                "name": flow["name"],
+                "projectId": flow["projectId"],
+                "liveVersion": flow["liveVersion"],
+                "usedIn": used_in,
+                "steps": steps.join(", "),
             })
         })
-        .collect()
+        .collect();
+    if rows.is_empty() && hidden == 0 {
+        output::info(&format!("no flow uses agent {agent}"));
+        return Ok(());
+    }
+    if !rows.is_empty() {
+        flow_api::table(
+            rt,
+            rows,
+            &[
+                "flowId",
+                "name",
+                "projectId",
+                "liveVersion",
+                "usedIn",
+                "steps",
+            ],
+        )?;
+    }
+    if hidden > 0 {
+        output::info(&format!(
+            "{hidden} more flow{} you may not see use{} it",
+            if hidden == 1 { "" } else { "s" },
+            if hidden == 1 { "s" } else { "" }
+        ));
+    }
+    Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn temp_file(name: &str, text: &str) -> String {
-        let path = std::env::temp_dir().join(format!("gz-flow-{}-{name}", std::process::id()));
-        std::fs::write(&path, text).unwrap();
-        path.display().to_string()
-    }
-
     #[test]
-    fn the_example_loads_and_makes_a_create_body() {
-        let path = temp_file("example.yaml", EXAMPLE);
-        let definition = load_definition(&path).unwrap();
-        assert_eq!(definition["nodes"].as_array().unwrap().len(), 4);
-        assert_eq!(definition["nodes"][1]["config"]["mode"], "supervisor");
-        let body = create_body(definition, Some(7)).unwrap();
-        assert_eq!(body["projectId"], 7);
-        assert_eq!(body["id"].as_str().unwrap().len(), 36, "a fresh UUID");
-    }
-
-    #[test]
-    fn loading_refuses_unknown_fields_and_non_objects() {
-        let typo = temp_file("typo.yaml", "name: x\nprojectId: 1\nnode: []\n");
-        let err = load_definition(&typo).unwrap_err().to_string();
-        assert!(err.contains("unknown field(s) node"), "{err}");
-        let list = temp_file("list.json", "[1, 2]");
-        assert!(load_definition(&list).is_err());
-        let bare = temp_file("bare", r#"{"name": "x", "nodes": []}"#);
-        assert_eq!(load_definition(&bare).unwrap()["name"], "x");
-    }
-
-    #[test]
-    fn create_needs_a_project_and_a_name() {
-        let mut map = Map::new();
-        map.insert("name".into(), json!("x"));
-        assert!(create_body(map.clone(), None)
-            .unwrap_err()
-            .to_string()
-            .contains("--project"));
-        let mut no_name = Map::new();
-        no_name.insert("projectId".into(), json!(3));
-        assert!(create_body(no_name, None).is_err());
-        map.insert("id".into(), json!("keep-me"));
-        assert_eq!(create_body(map, Some(1)).unwrap()["id"], "keep-me");
-    }
-
-    #[test]
-    fn issues_name_the_step_trigger_or_edge() {
-        let definition = json!({
-            "nodes": [{"id": "extract"}, {"id": "review"}],
-            "triggers": [{"id": "manual"}],
-            "edges": [{"id": "e1"}, {}],
-        });
-        let issues = json!([
-            {"code": "MemberUnknown", "message": "agent not found", "path": "nodes[1].config.members[0].agentId"},
-            {"code": "NodeTypeUnknown", "message": "unknown type", "path": "nodes[0]"},
-            {"code": "TriggerDuplicateId", "message": "used twice", "path": "triggers[0].id"},
-            {"code": "EdgeTargetUnknown", "message": "no such step", "path": "edges[1].target"},
-            {"code": "FlowFieldInvalid", "message": "a flow must be an object", "path": ""},
-            {"code": "X", "message": "bad output", "path": "output.nodeId"},
-        ]);
+    fn the_example_is_a_draft_with_the_documented_settings() {
+        let draft: Value = serde_yaml::from_str(EXAMPLE).unwrap();
+        assert_eq!(draft["limits"]["spendUsd"], 25);
+        let steps = draft["steps"].as_array().unwrap();
+        let kind = |id: &str| steps.iter().find(|s| s["id"] == id).unwrap().clone();
         assert_eq!(
-            issue_lines(&issues, &definition),
+            kind("shorten")["config"]["sessionId"],
+            "{{ steps.draft.output.sessionId }}"
+        );
+        assert_eq!(kind("review")["kind"], "repeat_until");
+        assert_eq!(kind("review")["config"]["maxRounds"], 5);
+        let wires = draft["wires"].as_array().unwrap();
+        assert!(wires
+            .iter()
+            .all(|w| steps.iter().any(|s| s["id"] == w["from"])));
+    }
+
+    #[test]
+    fn a_summary_row_reads_the_home_strip_and_what_needs_you() {
+        let row = summary_row(&json!({
+            "flowId": 4, "name": "n", "triggerKinds": ["schedule", "webhook"],
+            "lastRuns": [{"status": "failed"}, {"status": "succeeded"}, {"status": "waiting"}],
+            "needsYou": {"failedNotRerun": 1, "waitsYouCanAnswer": 2},
+        }));
+        assert_eq!(row["starts"], "schedule, webhook");
+        assert_eq!(row["recent"], "✗✓⏸");
+        assert_eq!(row["needsYou"], "1 failed, 2 to approve");
+        let quiet = summary_row(&json!({"flowId": 5, "lastRuns": [], "needsYou": {}}));
+        assert!(quiet["needsYou"].is_null());
+        assert!(quiet["recent"].is_null());
+    }
+
+    #[test]
+    fn projects_repeat_in_the_query() {
+        assert_eq!(
+            project_query(&[3, 9]),
             vec![
-                "step review: config.members[0].agentId: agent not found",
-                "step extract: unknown type",
-                "trigger manual: id: used twice",
-                "edge #2: target: no such step",
-                "a flow must be an object",
-                "output.nodeId: bad output",
+                ("projectId".to_string(), "3".to_string()),
+                ("projectId".to_string(), "9".to_string())
             ]
         );
-    }
-
-    #[test]
-    fn parameters_parse_json_values_over_a_file() {
-        let file = temp_file("params.json", r#"{"region": "EU", "limit": 5}"#);
-        let params = run_parameters(
-            &["region=APAC".into(), "dry=true".into(), "tags=[1,2]".into()],
-            Some(&format!("@{file}")),
-        )
-        .unwrap();
-        assert_eq!(
-            params,
-            json!({"region": "APAC", "limit": 5, "dry": true, "tags": [1, 2]})
-        );
-        assert!(run_parameters(&["oops".into()], None).is_err());
-    }
-
-    #[test]
-    fn approval_answers_use_the_engine_vocabulary() {
-        let step = json!({"id": "orc:1:approval", "name": "orchestration_approval"});
-        let tool = json!({"id": "orc:2:action", "name": "tool_approval"});
-        assert_eq!(
-            response(&step, true, None),
-            json!({"interruptId": "orc:1:approval", "decision": "approved"})
-        );
-        assert_eq!(
-            response(&step, false, Some("wrong totals".into())),
-            json!({"interruptId": "orc:1:approval", "decision": "rejected", "comment": "wrong totals"})
-        );
-        assert_eq!(response(&tool, false, None)["decision"], "denied");
-        let manual = manual_responses(&["a".into()], &["b".into()], Some("no")).unwrap();
-        assert_eq!(
-            manual[1],
-            json!({"interruptId": "b", "decision": "rejected", "comment": "no"})
-        );
-        assert!(manual_responses(&[], &[], None).is_err());
-    }
-
-    #[test]
-    fn step_rows_follow_execution_order() {
-        let rows = step_rows(&json!({"nodeExecutions": [
-            {"nodeId": "review", "memberKey": "billing", "nodeType": "agent", "status": "completed",
-             "sequence": 2, "attempt": 1, "durationMs": 900, "inputTokens": 1200, "outputTokens": 40, "totalCostUsd": "0.0010"},
-            {"nodeId": "extract", "nodeType": "agent", "status": "failed", "sequence": 1, "attempt": 2,
-             "error": {"code": "Timeout", "message": "took too long"}},
-        ]}));
-        assert_eq!(rows[0]["step"], "extract");
-        assert_eq!(rows[0]["error"], "took too long");
-        assert_eq!(rows[1]["step"], "review · billing");
-        assert_eq!(rows[1]["tokens"], "↑1.2k ↓40");
-        assert_eq!(rows[1]["duration"], "900ms");
     }
 }

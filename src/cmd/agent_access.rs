@@ -285,15 +285,15 @@ fn require_offset(flag: &str, value: &str) -> Result<()> {
     Ok(())
 }
 
-/// A request whose reply carries a secret shown once, and how it is shown.
-struct Reveal<'a> {
-    what: &'a str,
-    out: Option<&'a Path>,
+/// A request whose reply carries a secret shown once (in its `token`
+/// field), and how it is shown. `gz flows triggers` shows webhook tokens
+/// the same way.
+pub(crate) struct Reveal<'a> {
+    pub(crate) what: &'a str,
+    pub(crate) out: Option<&'a Path>,
 }
 
 impl Reveal<'_> {
-    /// Opens `--out` before asking, so a secret is never made with nowhere to
-    /// keep it; the file is removed again if the request fails.
     async fn request(
         &self,
         rt: &Runtime,
@@ -301,8 +301,18 @@ impl Reveal<'_> {
         path: &str,
         body: Option<Value>,
     ) -> Result<Revealed> {
+        self.request_with(rt.http.request_json(AGENTS, method, path, &[], body))
+            .await
+    }
+
+    /// Opens `--out` before `reply` is sent, so a secret is never made with
+    /// nowhere to keep it; the file is removed again if the request fails.
+    pub(crate) async fn request_with(
+        &self,
+        reply: impl std::future::Future<Output = Result<Value>>,
+    ) -> Result<Revealed> {
         let file = self.out.map(SecretFile::create).transpose()?;
-        let reply = rt.http.request_json(AGENTS, method, path, &[], body).await;
+        let reply = reply.await;
         match (reply, file) {
             (Ok(reply), file) => Ok(Revealed { reply, file }),
             (Err(err), Some(file)) => {
@@ -313,14 +323,14 @@ impl Reveal<'_> {
         }
     }
 
-    fn show(&self, rt: &Runtime, revealed: Revealed, done: &str) -> Result<()> {
+    pub(crate) fn show(&self, rt: &Runtime, revealed: Revealed, done: &str) -> Result<()> {
         let Revealed { mut reply, file } = revealed;
         let Some(secret) = reply[SECRET_FIELD].as_str().map(str::to_string) else {
             if let Some(file) = file {
                 file.discard();
             }
             bail!(
-                "the agent builder returned no {}; nothing was saved by gz",
+                "the service returned no {}; nothing was saved by gz",
                 self.what
             );
         };
@@ -355,7 +365,7 @@ fn print_record(rt: &Runtime, record: Value) -> Result<()> {
     output::print_value(&record, rt.format, rt.limit)
 }
 
-struct Revealed {
+pub(crate) struct Revealed {
     reply: Value,
     file: Option<SecretFile>,
 }

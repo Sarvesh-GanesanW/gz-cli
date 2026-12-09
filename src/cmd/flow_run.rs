@@ -1,444 +1,242 @@
-//! Flow runs (`/v1/flows/{id}/runs/...` in the agent builder): decoding the
-//! engine's `orchestration.*` events, folding them into per-node state, and
-//! showing that state live.
+//! `gz flows run`, `gz flows runs` and `gz flows waits`: starting runs and
+//! draft tests, following them step by step, rerunning, cancelling and
+//! answering approvals (flowUtils.js `startFlowRun`, `getFlowRun`,
+//! `rerunFlowRun`, `decideFlowApproval`, `remindFlowApprovers`).
 //!
-//! [`FlowEvent::parse`] decodes one SSE event; [`Board`] is pure state, so the
-//! display logic is unit-testable; [`follow_segment`] streams one run segment
-//! (a run pauses for approvals and continues as a new segment).
+//! The provider has no event stream: like the web app's run page
+//! (FlowRunPage.js `POLL_MS`, useDraftTest.js `TEST_POLL_MS`) gz reads the
+//! run again every few seconds and redraws the steps that changed. [`board`]
+//! is pure, so what a run looks like is unit-testable.
 
-use anyhow::Result;
-use indicatif::{MultiProgress, ProgressBar, ProgressStyle};
-use owo_colors::OwoColorize;
-use serde_json::Value;
+use std::collections::HashSet;
 use std::io::IsTerminal;
 use std::time::Duration;
 
-use crate::cmd::stream;
-use crate::cmd::Runtime;
-use crate::output::OutputFormat;
-use crate::sse::{Event, Flow};
+use anyhow::{bail, Context, Result};
+use indicatif::{MultiProgress, ProgressBar, ProgressStyle};
+use owo_colors::OwoColorize;
+use reqwest::Method;
+use serde_json::{json, Map, Value};
 
-const AGENTS: &str = "agents";
+use crate::cli::{FlowRunArgs, FlowRunStatus, FlowRunsAction, FlowTestInput, FlowWaitsAction};
+use crate::cmd::flow_api::{self, flow_path, money, run_path};
+use crate::cmd::{confirm, prompt_line, read_data_arg, Runtime};
+use crate::output::{self, OutputFormat};
+use crate::tui::format::epoch_ms;
 
-/// One flow-run event, decoded. Payload fields as the engine emits them
-/// (gz-agent-builder orchestration/engine.py, supervisor.py, swarm.py).
-#[derive(Debug, Clone, PartialEq)]
-pub enum FlowEvent {
-    NodeStarted {
-        node_id: String,
-        execution: Option<String>,
-        member: Option<String>,
-        tool: Option<String>,
-        attempt: u64,
-    },
-    NodeTool {
-        node_id: String,
-        tool: String,
-        running: bool,
-    },
-    NodeCompleted {
-        node_id: String,
-        execution: Option<String>,
-        duration_ms: Option<u64>,
-        cost_usd: Option<f64>,
-        preview: String,
-    },
-    NodeFailed {
-        node_id: String,
-        execution: Option<String>,
-        message: String,
-        will_retry: bool,
-    },
-    NodeSkipped {
-        node_id: String,
-        reason: Option<String>,
-    },
-    /// A wait step sleeping, or a sensor polling, until `until`.
-    NodeWaiting {
-        node_id: String,
-        until: Option<String>,
-    },
-    /// A team supervisor asked one of its members.
-    MemberCall {
-        member: String,
-        task: String,
-    },
-    /// A handoff-mode team member passed the task on.
-    Handoff {
-        from: String,
-        to: String,
-        message: String,
-    },
-    /// The run paused for these approvals.
-    Interrupted(Vec<Value>),
-    Totals {
-        input_tokens: u64,
-        output_tokens: u64,
-        cost_usd: Option<f64>,
-    },
-    BudgetExceeded(String),
-    /// The run (segment) ended: completed, failed, cancelled, or interrupted.
-    Finished {
-        status: String,
-        result: Option<Value>,
-        error: Option<String>,
-    },
-    Reconnect,
-    Done,
-    Other,
-}
+/// How often the web app's run page reads a run (FlowRunPage.js `POLL_MS`).
+const RUN_POLL: Duration = Duration::from_millis(3000);
+/// How often its test dock reads a draft test (useDraftTest.js `TEST_POLL_MS`).
+const TEST_POLL: Duration = Duration::from_millis(2000);
+const FINISHED: &[&str] = &["succeeded", "failed", "cancelled"];
+const RUN_COLUMNS: &[&str] = &[
+    "runId",
+    "status",
+    "isTest",
+    "triggerKind",
+    "version",
+    "startedBy",
+    "createdAt",
+    "finishedAt",
+    "costUsd",
+    "error",
+];
 
-const RUN_STATUSES: &[&str] = &["completed", "failed", "cancelled", "interrupted"];
-
-fn money(value: &Value) -> Option<f64> {
-    match value {
-        Value::String(text) => text.parse().ok(),
-        Value::Number(n) => n.as_f64(),
-        _ => None,
-    }
-}
-
-impl FlowEvent {
-    pub fn parse(event: &Event) -> Self {
-        if event.is_done() {
-            return Self::Done;
-        }
-        let data = event.json().unwrap_or(Value::Null);
-        let kind = data["type"]
-            .as_str()
-            .or(event.event.as_deref())
-            .unwrap_or("message");
-        let text = |key: &str| data[key].as_str().map(str::to_string);
-        let node = || text("nodeId").unwrap_or_default();
-        match kind {
-            "orchestration.node.started" => Self::NodeStarted {
-                node_id: node(),
-                execution: text("executionId"),
-                member: text("memberKey"),
-                tool: text("toolName"),
-                attempt: data["attempt"].as_u64().unwrap_or(1),
-            },
-            "orchestration.node.tool" => Self::NodeTool {
-                node_id: node(),
-                tool: text("toolName").unwrap_or_else(|| "tool".to_string()),
-                running: data["status"].as_str().is_none_or(|s| s == "started"),
-            },
-            "orchestration.node.completed" => Self::NodeCompleted {
-                node_id: node(),
-                execution: text("executionId"),
-                duration_ms: data["durationMs"].as_u64(),
-                cost_usd: money(&data["totalCostUsd"]),
-                preview: text("outputPreview").unwrap_or_default(),
-            },
-            "orchestration.node.failed" => Self::NodeFailed {
-                node_id: node(),
-                execution: text("executionId"),
-                message: data["error"]["message"]
-                    .as_str()
-                    .or(data["error"]["code"].as_str())
-                    .unwrap_or("failed")
-                    .to_string(),
-                will_retry: data["willRetry"].as_bool().unwrap_or(false),
-            },
-            "orchestration.node.skipped" => Self::NodeSkipped {
-                node_id: node(),
-                reason: text("reason"),
-            },
-            "orchestration.node.waiting" | "orchestration.node.parked" => Self::NodeWaiting {
-                node_id: node(),
-                until: text("wakeAt").or_else(|| text("nextPollAt")),
-            },
-            "orchestration.member_call" => Self::MemberCall {
-                member: text("memberKey").unwrap_or_default(),
-                task: text("task").unwrap_or_default(),
-            },
-            "orchestration.handoff" => Self::Handoff {
-                from: text("fromMember").unwrap_or_default(),
-                to: text("toMember").unwrap_or_default(),
-                message: text("message").unwrap_or_default(),
-            },
-            "orchestration.interrupted" => {
-                Self::Interrupted(data["interrupts"].as_array().cloned().unwrap_or_default())
-            }
-            "orchestration.totals" => Self::Totals {
-                input_tokens: data["inputTokens"].as_u64().unwrap_or(0),
-                output_tokens: data["outputTokens"].as_u64().unwrap_or(0),
-                cost_usd: money(&data["totalCostUsd"]),
-            },
-            "orchestration.budget.exceeded" => Self::BudgetExceeded(stream::message(&data)),
-            "reconnect" => Self::Reconnect,
-            status if RUN_STATUSES.contains(&status) => Self::Finished {
-                status: status.to_string(),
-                result: data.get("result").cloned().filter(|r| !r.is_null()),
-                error: text("message").or_else(|| text("error")),
-            },
-            _ => Self::Other,
-        }
-    }
-}
-
-/// How a node ended.
+/// Where a step stands in a run.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Finish {
-    Completed,
-    Failed,
-    Skipped,
-}
-
-/// Where a node is.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Phase {
+pub enum StepPhase {
     Pending,
     Running,
     Waiting,
-    Paused,
-    Done(Finish),
+    Succeeded,
+    Failed,
+    Skipped,
+    Cancelled,
 }
 
+impl StepPhase {
+    fn of(status: &str) -> Self {
+        match status {
+            "running" => Self::Running,
+            "waiting" => Self::Waiting,
+            "succeeded" => Self::Succeeded,
+            "failed" => Self::Failed,
+            "skipped" => Self::Skipped,
+            "cancelled" => Self::Cancelled,
+            _ => Self::Pending,
+        }
+    }
+
+    fn symbol(self) -> &'static str {
+        match self {
+            Self::Pending => "○",
+            Self::Running => "▶",
+            Self::Waiting => "◷",
+            Self::Succeeded => "✓",
+            Self::Failed => "✗",
+            Self::Skipped => "–",
+            Self::Cancelled => "⊘",
+        }
+    }
+}
+
+/// One step of a run as gz shows it: its latest attempt.
 #[derive(Debug, Clone, PartialEq)]
-pub struct NodeState {
-    pub id: String,
+pub struct StepState {
+    pub key: String,
     pub title: String,
     pub kind: String,
-    pub phase: Phase,
-    /// The tool running right now, or what a waiting step waits for.
-    pub detail: Option<String>,
-    /// The team member working now (agent.team nodes).
-    pub member: Option<String>,
+    pub phase: StepPhase,
+    pub attempt: u64,
     pub duration_ms: Option<u64>,
     pub cost_usd: Option<f64>,
+    /// What a waiting step waits for, or how a test treated the step.
+    pub note: Option<String>,
     pub error: Option<String>,
-    /// Executions of team members, which report under the team's step id;
-    /// their completion is not the step's.
-    member_executions: Vec<String>,
 }
 
-impl NodeState {
-    fn new(id: &str, title: &str, kind: &str) -> Self {
-        Self {
-            id: id.to_string(),
-            title: title.to_string(),
-            kind: kind.to_string(),
-            phase: Phase::Pending,
-            detail: None,
-            member: None,
-            duration_ms: None,
-            cost_usd: None,
-            error: None,
-            member_executions: Vec::new(),
-        }
-    }
-
-    fn is_member_execution(&self, execution: &Option<String>) -> bool {
-        execution
-            .as_ref()
-            .is_some_and(|id| self.member_executions.contains(id))
-    }
-}
-
-/// Run state folded from flow events. Pure: no I/O.
-#[derive(Debug, Default)]
-pub struct Board {
-    pub nodes: Vec<NodeState>,
-    pub totals: Option<(u64, u64, Option<f64>)>,
-}
-
-impl Board {
-    /// A board seeded with a flow definition's steps, all pending.
-    pub fn for_flow(flow: &Value) -> Self {
-        let nodes = flow["nodes"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter_map(|node| {
-                let id = node["id"].as_str()?;
-                let title = node["title"].as_str().unwrap_or(id);
-                Some(NodeState::new(
-                    id,
-                    title,
-                    node["type"].as_str().unwrap_or_default(),
-                ))
+/// The run's steps in the definition's order, each at its latest attempt;
+/// steps the run has that the definition lacks come last.
+pub fn board(definition: &Value, run: &Value) -> Vec<StepState> {
+    let mut steps: Vec<StepState> = definition["steps"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|step| {
+            let key = step["id"].as_str()?;
+            Some(StepState {
+                key: key.to_string(),
+                title: step["title"].as_str().unwrap_or(key).to_string(),
+                kind: step["kind"].as_str().unwrap_or_default().to_string(),
+                phase: StepPhase::Pending,
+                attempt: 0,
+                duration_ms: None,
+                cost_usd: None,
+                note: None,
+                error: None,
             })
-            .collect();
-        Self {
-            nodes,
-            totals: None,
+        })
+        .collect();
+    let waits = run["waits"].as_array().cloned().unwrap_or_default();
+    for attempt in run["steps"].as_array().into_iter().flatten() {
+        let Some(key) = attempt["stepKey"].as_str() else {
+            continue;
+        };
+        let number = attempt["attempt"].as_u64().unwrap_or(1);
+        let index = match steps.iter().position(|s| s.key == key) {
+            Some(index) => index,
+            None => {
+                steps.push(StepState {
+                    key: key.to_string(),
+                    title: key.to_string(),
+                    kind: attempt["stepKind"].as_str().unwrap_or_default().to_string(),
+                    phase: StepPhase::Pending,
+                    attempt: 0,
+                    duration_ms: None,
+                    cost_usd: None,
+                    note: None,
+                    error: None,
+                });
+                steps.len() - 1
+            }
+        };
+        let state = &mut steps[index];
+        if number < state.attempt {
+            continue;
         }
+        let phase = StepPhase::of(attempt["status"].as_str().unwrap_or_default());
+        state.phase = phase;
+        state.attempt = number;
+        state.duration_ms = span_ms(&attempt["startedAt"], &attempt["finishedAt"]);
+        state.cost_usd = attempt["costUsd"].as_f64().filter(|cost| *cost > 0.0);
+        state.error = attempt["error"].as_str().map(str::to_string);
+        state.note = match phase {
+            StepPhase::Waiting => waits
+                .iter()
+                .find(|wait| {
+                    wait["stepRunId"] == attempt["stepRunId"]
+                        && wait["status"].as_str() == Some("open")
+                })
+                .map(wait_note),
+            _ => test_note(&attempt["test"]),
+        };
     }
+    steps
+}
 
-    fn node_mut(&mut self, node_id: &str) -> &mut NodeState {
-        if let Some(index) = self.nodes.iter().position(|n| n.id == node_id) {
-            return &mut self.nodes[index];
+fn span_ms(started: &Value, finished: &Value) -> Option<u64> {
+    let span = epoch_ms(finished)? - epoch_ms(started)?;
+    u64::try_from(span).ok()
+}
+
+/// What an open wait waits for (records.py `WaitKind`).
+fn wait_note(wait: &Value) -> String {
+    match wait["kind"].as_str().unwrap_or_default() {
+        "approval" => {
+            let approvers: Vec<&str> = wait["approvers"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+                .collect();
+            format!(
+                "waiting for approval by {} (wait {})",
+                approvers.join(", "),
+                wait["waitId"]
+            )
         }
-        // Engine-made steps (e.g. `$synthesize`) aren't in the definition.
-        self.nodes
-            .push(NodeState::new(node_id, node_id.trim_start_matches('$'), ""));
-        self.nodes.last_mut().expect("just pushed")
-    }
-
-    /// The team node whose members are working: the running agent.team.
-    fn running_team(&mut self) -> Option<&mut NodeState> {
-        self.nodes
-            .iter_mut()
-            .find(|n| n.kind == "agent.team" && n.phase == Phase::Running)
-    }
-
-    /// Applies one event; returns the id of the node it changed, if any.
-    pub fn apply(&mut self, event: &FlowEvent) -> Option<String> {
-        match event {
-            FlowEvent::NodeStarted {
-                node_id,
-                execution,
-                member,
-                tool,
-                ..
-            } => {
-                let node = self.node_mut(node_id);
-                node.phase = Phase::Running;
-                node.error = None;
-                if let Some(member) = member {
-                    node.member = Some(member.clone());
-                    node.member_executions.extend(execution.clone());
-                }
-                node.detail = tool.clone();
-                Some(node_id.clone())
-            }
-            FlowEvent::NodeTool {
-                node_id,
-                tool,
-                running,
-            } => {
-                let node = self.node_mut(node_id);
-                node.detail = running.then(|| tool.clone());
-                Some(node_id.clone())
-            }
-            FlowEvent::NodeCompleted {
-                node_id,
-                execution,
-                duration_ms,
-                cost_usd,
-                ..
-            } => {
-                let node = self.node_mut(node_id);
-                // A team member's execution finishing isn't the team finishing.
-                if node.is_member_execution(execution) {
-                    node.detail = None;
-                    return Some(node_id.clone());
-                }
-                node.phase = Phase::Done(Finish::Completed);
-                node.duration_ms = *duration_ms;
-                node.cost_usd = *cost_usd;
-                node.detail = None;
-                node.member = None;
-                Some(node_id.clone())
-            }
-            FlowEvent::NodeFailed {
-                node_id,
-                execution,
-                message,
-                will_retry,
-            } => {
-                let node = self.node_mut(node_id);
-                node.error = Some(message.clone());
-                node.detail = None;
-                if !will_retry && !node.is_member_execution(execution) {
-                    node.phase = Phase::Done(Finish::Failed);
-                }
-                Some(node_id.clone())
-            }
-            FlowEvent::NodeSkipped { node_id, .. } => {
-                let node = self.node_mut(node_id);
-                node.phase = Phase::Done(Finish::Skipped);
-                Some(node_id.clone())
-            }
-            FlowEvent::NodeWaiting { node_id, until } => {
-                let node = self.node_mut(node_id);
-                node.phase = Phase::Waiting;
-                node.detail = until.as_ref().map(|t| format!("until {t}"));
-                Some(node_id.clone())
-            }
-            FlowEvent::MemberCall { member, .. } => {
-                let team = self.running_team()?;
-                team.member = Some(member.clone());
-                team.detail = None;
-                Some(team.id.clone())
-            }
-            FlowEvent::Handoff { to, .. } => {
-                let team = self.running_team()?;
-                team.member = Some(to.clone());
-                team.detail = None;
-                Some(team.id.clone())
-            }
-            FlowEvent::Interrupted(interrupts) => {
-                for interrupt in interrupts {
-                    if let Some(node_id) = interrupt["nodeId"].as_str() {
-                        self.node_mut(node_id).phase = Phase::Paused;
-                    }
-                }
-                None
-            }
-            FlowEvent::Totals {
-                input_tokens,
-                output_tokens,
-                cost_usd,
-            } => {
-                self.totals = Some((*input_tokens, *output_tokens, *cost_usd));
-                None
-            }
-            _ => None,
-        }
-    }
-
-    pub fn node(&self, node_id: &str) -> Option<&NodeState> {
-        self.nodes.iter().find(|n| n.id == node_id)
+        "timer" => match wait["dueAt"].as_str() {
+            Some(due) => format!("waiting until {due}"),
+            None => "waiting".to_string(),
+        },
+        "job" => "waiting for its ETL job".to_string(),
+        "flow" => "waiting for the runs it started".to_string(),
+        "files" => "waiting for the feed's next batch".to_string(),
+        "agent" => "waiting for the agent's answer".to_string(),
+        other => format!("waiting ({other})"),
     }
 }
 
-/// `○ Extract`, `⠋ Review team · billing · get_invoice`, `✓ Extract  12.3s · $0.0021`.
-pub fn node_line(node: &NodeState, spinner: &str) -> String {
-    match node.phase {
-        Phase::Pending => format!("○ {}", node.title),
-        Phase::Paused => format!("⏸ {} · waiting for approval", node.title),
-        Phase::Running | Phase::Waiting => {
-            let mut parts = vec![node.title.clone()];
-            parts.extend(node.member.clone());
-            parts.extend(node.detail.clone());
-            let symbol = if node.phase == Phase::Waiting {
-                "◷"
-            } else {
-                spinner
-            };
-            format!("{symbol} {}", parts.join(" · "))
-        }
-        Phase::Done(finish) => {
-            let symbol = match finish {
-                Finish::Completed => "✓",
-                Finish::Failed => "✗",
-                Finish::Skipped => "–",
-            };
-            let mut line = format!("{symbol} {}", node.title);
-            let stats = node_stats(node);
-            if !stats.is_empty() {
-                line.push_str("  ");
-                line.push_str(&stats);
-            }
-            if let (Finish::Failed, Some(error)) = (finish, &node.error) {
-                line.push_str(&format!(" · {error}"));
-            }
-            line
-        }
-    }
+/// How a draft test treated a step (flows/test_mode.py `TestStatus`).
+fn test_note(test: &Value) -> Option<String> {
+    let note = match test["status"].as_str()? {
+        "ran" => return None,
+        "pinned" => "pinned output used".to_string(),
+        "notRunInTest" => "not run in a test".to_string(),
+        "notSent" => "not sent in a test".to_string(),
+        "redirected" => match test["target"].as_str() {
+            Some(target) => format!("sent to {target} instead"),
+            None => "redirected in a test".to_string(),
+        },
+        other => other.to_string(),
+    };
+    Some(note)
 }
 
-fn node_stats(node: &NodeState) -> String {
-    let mut parts = Vec::new();
-    if let Some(ms) = node.duration_ms {
-        parts.push(format_duration(ms));
+/// `✓ Load orders  12.3s · $0.0210`, `◷ Sign-off · waiting for approval by ada (wait 4)`.
+pub fn step_line(step: &StepState) -> String {
+    let mut line = format!("{} {}", step.phase.symbol(), step.title);
+    let mut facts = Vec::new();
+    if step.attempt > 1 {
+        facts.push(format!("attempt {}", step.attempt));
     }
-    if let Some(cost) = node.cost_usd.filter(|c| *c > 0.0) {
-        parts.push(format!("${cost:.4}"));
+    if let Some(ms) = step.duration_ms {
+        facts.push(format_duration(ms));
     }
-    parts.join(" · ")
+    if let Some(cost) = step.cost_usd {
+        facts.push(money(&json!(cost)).unwrap_or_default());
+    }
+    if !facts.is_empty() {
+        line.push_str("  ");
+        line.push_str(&facts.join(" · "));
+    }
+    if let Some(note) = &step.note {
+        line.push_str(&format!(" · {note}"));
+    }
+    if let (StepPhase::Failed, Some(error)) = (step.phase, &step.error) {
+        line.push_str(&format!(" · {error}"));
+    }
+    line
 }
 
 pub fn format_duration(ms: u64) -> String {
@@ -451,244 +249,428 @@ pub fn format_duration(ms: u64) -> String {
     }
 }
 
-pub fn compact(n: u64) -> String {
-    if n >= 1_000_000 {
-        format!("{:.1}M", n as f64 / 1_000_000.0)
-    } else if n >= 1_000 {
-        format!("{:.1}k", n as f64 / 1_000.0)
-    } else {
-        n.to_string()
-    }
-}
-
-fn first_line(text: &str, max: usize) -> String {
-    let line = text.lines().next().unwrap_or_default().trim();
-    if line.chars().count() <= max {
-        return line.to_string();
-    }
-    let cut: String = line.chars().take(max.saturating_sub(1)).collect();
-    format!("{cut}…")
-}
-
-/// A printed line per event for logs and non-interactive output; team
-/// member calls and handoffs also print above the live board.
-pub fn log_line(board: &Board, event: &FlowEvent) -> Option<String> {
-    let title = |id: &str| {
-        board
-            .node(id)
-            .map(|n| n.title.clone())
-            .unwrap_or_else(|| id.to_string())
+/// `--param key=value` (values parse as JSON when they can: numbers,
+/// booleans, lists) merged over `--params JSON|@file.json`.
+pub fn run_parameters(params: &[String], file: Option<&str>) -> Result<Map<String, Value>> {
+    let mut parameters = match read_data_arg(file)? {
+        Some(Value::Object(map)) => map,
+        Some(_) => bail!("--params must be a JSON object of parameter values"),
+        None => Map::new(),
     };
-    match event {
-        FlowEvent::NodeStarted {
-            node_id,
-            member,
-            attempt,
-            ..
-        } => {
-            let retry = if *attempt > 1 {
-                format!(" (attempt {attempt})")
-            } else {
-                String::new()
-            };
-            Some(match member {
-                Some(member) => format!("▶ {} · {member}{retry}", title(node_id)),
-                None => format!("▶ {}{retry}", title(node_id)),
-            })
-        }
-        FlowEvent::NodeTool {
-            node_id,
-            tool,
-            running: true,
-        } => Some(format!("  ⎿  {} · {tool}", title(node_id))),
-        FlowEvent::NodeCompleted { node_id, .. } | FlowEvent::NodeSkipped { node_id, .. } => {
-            board.node(node_id).map(|n| node_line(n, ""))
-        }
-        FlowEvent::NodeFailed {
-            node_id,
-            message,
-            will_retry: true,
-            ..
-        } => Some(format!("↻ {} failed, retrying: {message}", title(node_id))),
-        FlowEvent::NodeFailed { node_id, .. } => board.node(node_id).map(|n| node_line(n, "")),
-        FlowEvent::NodeWaiting { node_id, .. } => board.node(node_id).map(|n| node_line(n, "")),
-        FlowEvent::MemberCall { member, task } => {
-            Some(format!("  ⎿  asks {member}: {}", first_line(task, 80)))
-        }
-        FlowEvent::Handoff { from, to, message } => {
-            let reason = first_line(message, 80);
-            Some(if reason.is_empty() {
-                format!("⇢ {from} → {to}")
-            } else {
-                format!("⇢ {from} → {to} ({reason})")
-            })
-        }
-        FlowEvent::BudgetExceeded(why) => Some(format!("⚠ budget exceeded: {why}")),
-        _ => None,
+    for item in params {
+        let (key, raw) = item
+            .split_once('=')
+            .with_context(|| format!("--param must be name=value, got '{item}'"))?;
+        let value = serde_json::from_str(raw).unwrap_or_else(|_| json!(raw));
+        parameters.insert(key.trim().to_string(), value);
     }
+    Ok(parameters)
 }
 
-/// How one run segment ended.
-#[derive(Debug, Default, Clone, PartialEq)]
-pub struct SegmentEnd {
-    pub status: Option<String>,
-    pub result: Option<Value>,
-    pub error: Option<String>,
-    pub interrupts: Vec<Value>,
+/// The start body, as flowUtils.js `startFlowRun` builds it.
+pub fn start_body(args: &FlowRunArgs, parameters: Map<String, Value>) -> Value {
+    let mut body = json!({"draft": args.test});
+    if !parameters.is_empty() {
+        body["parameters"] = Value::Object(parameters);
+    }
+    if let Some(step) = &args.stop_after {
+        body["stopAfter"] = json!(step);
+    }
+    if let Some(run) = &args.continue_from {
+        body["continueFrom"] = json!(run);
+    }
+    if let Some(input) = args.input_from {
+        body["inputFrom"] = json!(match input {
+            FlowTestInput::LastRun => "lastRun",
+            FlowTestInput::Given => "given",
+        });
+    }
+    if !args.allow_real_run.is_empty() {
+        body["allowRealRun"] = json!(args.allow_real_run);
+    }
+    body
 }
 
-/// Streams one segment (`/v1/flows/{flow}/runs/{run}/events`) into the board.
-/// Prints NDJSON in `-o json`/`yaml`; otherwise a live per-node display on a
-/// terminal, or one line per event.
-pub async fn follow_segment(
-    rt: &Runtime,
-    flow_id: &str,
-    run_id: &str,
-    board: &mut Board,
-) -> Result<SegmentEnd> {
-    let path = format!(
-        "/v1/flows/{}/runs/{}/events",
-        crate::cmd::seg(flow_id),
-        crate::cmd::seg(run_id)
-    );
-    let interactive = rt.format == OutputFormat::Table && std::io::stderr().is_terminal();
-    let mut live = interactive.then(|| LiveBoard::new(board));
-    let mut end = SegmentEnd::default();
-    let mut last_id = None;
-    stream::read_run(&rt.http, AGENTS, &path, &mut last_id, |event, _| {
-        if rt.format != OutputFormat::Table {
-            print_ndjson(event)?;
-        }
-        let parsed = FlowEvent::parse(event);
-        let changed = board.apply(&parsed);
-        if rt.format == OutputFormat::Table {
-            show(&mut live, board, &parsed, changed.as_deref());
-        }
-        Ok(match parsed {
-            FlowEvent::Interrupted(interrupts) => {
-                end.interrupts = interrupts;
-                Flow::Continue
-            }
-            FlowEvent::Finished {
-                status,
-                result,
-                error,
-            } => {
-                end.status = Some(status);
-                end.result = result;
-                end.error = error;
-                Flow::Continue
-            }
-            FlowEvent::Done => Flow::Stop,
-            _ => Flow::Continue,
-        })
-    })
-    .await?;
-    if let Some(live) = live {
-        live.finish(board);
+/// `gz flows run`: starts a run or a draft test and follows it.
+pub async fn start(rt: &Runtime, args: &FlowRunArgs) -> Result<()> {
+    let flow = args.flow;
+    let parameters = run_parameters(&args.params, args.params_file.as_deref())?;
+    if !args.test {
+        confirm(
+            args.yes,
+            &format!(
+                "Run flow {flow}'s live version now? Its steps act for real (jobs, emails, writes)"
+            ),
+        )?;
+    } else if !args.allow_real_run.is_empty() {
+        confirm(
+            args.yes,
+            &format!(
+                "Test flow {flow}'s draft and run {} for real?",
+                args.allow_real_run.join(", ")
+            ),
+        )?;
     }
-    Ok(end)
+    let body = start_body(args, parameters);
+    let started = flow_api::send(rt, Method::POST, &flow_path(flow, "/runs"), Some(body)).await?;
+    let run_id = started["runId"]
+        .as_str()
+        .context("the flow service returned no runId")?
+        .to_string();
+    if args.detach {
+        return print_detached(rt, flow, &run_id, started);
+    }
+    if rt.format == OutputFormat::Table && !rt.quiet {
+        let what = if args.test {
+            "test of the draft"
+        } else {
+            "run"
+        };
+        eprintln!("{}", format!("● flow {flow} · {what} {run_id}").bold());
+    }
+    follow(rt, flow, &run_id).await
 }
 
-fn show(live: &mut Option<LiveBoard>, board: &Board, event: &FlowEvent, changed: Option<&str>) {
-    match live {
-        Some(live) => {
-            if matches!(
-                event,
-                FlowEvent::MemberCall { .. }
-                    | FlowEvent::Handoff { .. }
-                    | FlowEvent::BudgetExceeded(_)
-            ) {
-                if let Some(line) = log_line(board, event) {
-                    live.println(&line);
-                }
-            }
-            if let Some(node_id) = changed {
-                live.update(board, node_id);
-            }
-        }
-        None => {
-            if let Some(line) = log_line(board, event) {
-                eprintln!("{}", line.dimmed());
-            }
-        }
+fn print_detached(rt: &Runtime, flow: i64, run_id: &str, started: Value) -> Result<()> {
+    if rt.format != OutputFormat::Table {
+        return output::print_value(&started, rt.format, rt.limit);
     }
-}
-
-fn print_ndjson(event: &Event) -> Result<()> {
-    let mut line = event.json().unwrap_or(Value::Null);
-    if line.is_object() && line.get("type").is_none() {
-        if let Some(kind) = &event.event {
-            line["type"] = Value::String(kind.clone());
-        }
-    }
-    if !line.is_null() {
-        println!("{}", serde_json::to_string(&line)?);
-    }
+    println!("{run_id}");
+    output::info(&format!(
+        "follow it: gz flows runs show {flow} {run_id} --watch · cancel: gz flows runs cancel {flow} {run_id}"
+    ));
     Ok(())
 }
 
-/// The interactive display: one redrawn line per node.
+/// The definition a run follows: its version's, or the draft for a test.
+async fn definition_of(rt: &Runtime, flow: i64, run: &Value) -> Result<Value> {
+    match run["version"].as_i64() {
+        Some(version) => {
+            let found =
+                flow_api::get(rt, &flow_path(flow, &format!("/versions/{version}")), &[]).await?;
+            Ok(found["definition"].clone())
+        }
+        None => {
+            let found = flow_api::get(rt, &flow_path(flow, ""), &[]).await?;
+            Ok(found["draft"].clone())
+        }
+    }
+}
+
+async fn read_run(rt: &Runtime, flow: i64, run_id: &str) -> Result<Value> {
+    flow_api::get(rt, &run_path(flow, run_id, ""), &[]).await
+}
+
+/// Follows a run until it ends, redrawing its steps; asks for approvals the
+/// user can give when someone is at the terminal.
+async fn follow(rt: &Runtime, flow: i64, run_id: &str) -> Result<()> {
+    let mut run = read_run(rt, flow, run_id).await?;
+    let definition = definition_of(rt, flow, &run).await?;
+    let interval = if run["isTest"].as_bool() == Some(true) {
+        TEST_POLL
+    } else {
+        RUN_POLL
+    };
+    let mut display = Display::new(rt, &board(&definition, &run));
+    let mut asked: HashSet<i64> = HashSet::new();
+    loop {
+        let steps = board(&definition, &run);
+        display.update(&steps);
+        if is_finished(&run) {
+            display.finish(&steps);
+            return report_end(rt, flow, &run, &steps);
+        }
+        for wait in open_approvals(&run) {
+            let wait_id = wait["waitId"].as_i64().unwrap_or_default();
+            if !asked.insert(wait_id) {
+                continue;
+            }
+            match approval_turn(rt, &wait) {
+                Turn::Ask => {
+                    let answer = display.suspend(|| ask_approval(&wait))?;
+                    if let Some((decision, comment)) = answer {
+                        decide(rt, flow, run_id, wait_id, decision, comment.as_deref()).await?;
+                    }
+                }
+                Turn::Explain => {
+                    display.finish(&steps);
+                    bail!("{}", waiting_text(flow, run_id, &wait));
+                }
+                Turn::Watch => display.note(&format!(
+                    "waiting for approval by {} · answer: gz flows waits decide {flow} {run_id} {wait_id} --approve",
+                    approvers(&wait).join(", ")
+                )),
+            }
+        }
+        tokio::time::sleep(interval).await;
+        run = read_run(rt, flow, run_id).await?;
+    }
+}
+
+fn is_finished(run: &Value) -> bool {
+    run["status"]
+        .as_str()
+        .is_some_and(|status| FINISHED.contains(&status))
+}
+
+fn open_approvals(run: &Value) -> Vec<Value> {
+    run["waits"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|wait| {
+            wait["kind"].as_str() == Some("approval") && wait["status"].as_str() == Some("open")
+        })
+        .cloned()
+        .collect()
+}
+
+fn approvers(wait: &Value) -> Vec<String> {
+    wait["approvers"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .map(str::to_string)
+        .collect()
+}
+
+/// What `follow` does about an open approval.
+enum Turn {
+    /// The user may be an approver and is at the terminal: ask.
+    Ask,
+    /// Nobody can answer here: stop and say how to answer.
+    Explain,
+    /// Someone else answers it: keep watching.
+    Watch,
+}
+
+fn approval_turn(rt: &Runtime, wait: &Value) -> Turn {
+    let at_terminal =
+        rt.format == OutputFormat::Table && !rt.no_input && std::io::stdin().is_terminal();
+    if !at_terminal {
+        return Turn::Explain;
+    }
+    let user = rt
+        .http
+        .resolved()
+        .profile
+        .username
+        .clone()
+        .unwrap_or_default();
+    let may_answer = approvers(wait)
+        .iter()
+        .any(|approver| approver.eq_ignore_ascii_case(&user) || approver.starts_with("group:"));
+    if may_answer {
+        Turn::Ask
+    } else {
+        Turn::Watch
+    }
+}
+
+fn waiting_text(flow: i64, run_id: &str, wait: &Value) -> String {
+    let wait_id = &wait["waitId"];
+    format!(
+        "run {run_id} is waiting for approval by {} ({})\n  \
+         answer: gz flows waits decide {flow} {run_id} {wait_id} --approve (or --reject --comment …)\n  \
+         remind: gz flows waits remind {flow} {run_id} {wait_id}\n  \
+         follow: gz flows runs show {flow} {run_id} --watch",
+        approvers(wait).join(", "),
+        wait["message"].as_str().unwrap_or("approval")
+    )
+}
+
+/// Asks once; `None` leaves the approval open.
+fn ask_approval(wait: &Value) -> Result<Option<(&'static str, Option<String>)>> {
+    eprintln!();
+    eprintln!(
+        "{} {}",
+        "?".yellow().bold(),
+        wait["message"]
+            .as_str()
+            .unwrap_or("Approve this step?")
+            .bold()
+    );
+    let answer =
+        prompt_line("  approve [y] · reject [n] · reject with a note [c] · leave it open [s] › ")?;
+    Ok(match answer.to_ascii_lowercase().as_str() {
+        "y" | "yes" => Some(("approved", None)),
+        "n" | "no" => Some(("rejected", None)),
+        "c" => Some(("rejected", Some(prompt_line("  note › ")?))),
+        _ => None,
+    })
+}
+
+async fn decide(
+    rt: &Runtime,
+    flow: i64,
+    run_id: &str,
+    wait: i64,
+    decision: &str,
+    comment: Option<&str>,
+) -> Result<Value> {
+    let mut body = json!({"decision": decision});
+    if let Some(comment) = comment.filter(|c| !c.trim().is_empty()) {
+        body["comment"] = json!(comment);
+    }
+    let path = run_path(flow, run_id, &format!("/waits/{wait}/decision"));
+    flow_api::send(rt, Method::POST, &path, Some(body)).await
+}
+
+fn report_end(rt: &Runtime, flow: i64, run: &Value, steps: &[StepState]) -> Result<()> {
+    if rt.format != OutputFormat::Table {
+        output::print_value(run, rt.format, rt.limit)?;
+    }
+    let run_id = run["runId"].as_str().unwrap_or_default();
+    match run["status"].as_str().unwrap_or_default() {
+        "succeeded" => {
+            if rt.format == OutputFormat::Table {
+                let mut summary = format!("✓ run {run_id} succeeded");
+                if let Some(cost) = run["costUsd"].as_f64().filter(|c| *c > 0.0) {
+                    summary.push_str(&format!(" · {}", money(&json!(cost)).unwrap_or_default()));
+                }
+                eprintln!("{}", summary.green());
+            }
+            Ok(())
+        }
+        "cancelled" => bail!("run {run_id} was cancelled"),
+        _ => {
+            let reason = run["error"].as_str().unwrap_or("see gz flows runs show");
+            let failed = steps.iter().find(|step| step.phase == StepPhase::Failed);
+            let next = match failed {
+                Some(step) => format!(
+                    "\nnext: fix it, then rerun from that step: gz flows runs rerun {flow} {run_id} --from-step {}",
+                    step.key
+                ),
+                None => String::new(),
+            };
+            bail!("run {run_id} failed: {reason}{next}")
+        }
+    }
+}
+
+/// The run's steps on screen: redrawn lines on a terminal, else one printed
+/// line per change; nothing in `-o json`.
+struct Display {
+    live: Option<LiveBoard>,
+    printed: Vec<String>,
+    quiet: bool,
+}
+
+impl Display {
+    fn new(rt: &Runtime, steps: &[StepState]) -> Self {
+        let table = rt.format == OutputFormat::Table;
+        let interactive = table && !rt.quiet && std::io::stderr().is_terminal();
+        Self {
+            live: interactive.then(|| LiveBoard::new(steps)),
+            printed: Vec::new(),
+            quiet: !table || rt.quiet,
+        }
+    }
+
+    fn update(&mut self, steps: &[StepState]) {
+        if let Some(live) = &mut self.live {
+            live.update(steps);
+            return;
+        }
+        if self.quiet {
+            return;
+        }
+        for step in steps.iter().filter(|s| s.phase != StepPhase::Pending) {
+            let line = step_line(step);
+            if !self.printed.contains(&line) {
+                eprintln!("{}", line.dimmed());
+                self.printed.push(line);
+            }
+        }
+    }
+
+    fn note(&mut self, line: &str) {
+        if self.quiet || self.printed.iter().any(|seen| seen == line) {
+            return;
+        }
+        match &self.live {
+            Some(live) => live
+                .progress
+                .println(line.dimmed().to_string())
+                .unwrap_or_default(),
+            None => eprintln!("{}", line.dimmed()),
+        }
+        self.printed.push(line.to_string());
+    }
+
+    fn suspend<T>(&self, work: impl FnOnce() -> T) -> T {
+        match &self.live {
+            Some(live) => live.progress.suspend(work),
+            None => work(),
+        }
+    }
+
+    fn finish(&mut self, steps: &[StepState]) {
+        if let Some(live) = self.live.take() {
+            live.finish(steps);
+        }
+    }
+}
+
+/// One redrawn line per step.
 struct LiveBoard {
     progress: MultiProgress,
     bars: Vec<(String, ProgressBar)>,
 }
 
 impl LiveBoard {
-    fn new(board: &Board) -> Self {
+    fn new(steps: &[StepState]) -> Self {
         let mut live = Self {
             progress: MultiProgress::new(),
             bars: Vec::new(),
         };
-        for node in &board.nodes {
-            live.add(node);
+        for step in steps {
+            live.add(step);
         }
         live
     }
 
-    fn add(&mut self, node: &NodeState) -> &ProgressBar {
+    fn add(&mut self, step: &StepState) {
         let bar = self.progress.add(ProgressBar::new_spinner());
-        style_for(&bar, node);
-        self.bars.push((node.id.clone(), bar));
-        &self.bars.last().expect("just pushed").1
+        style_for(&bar, step);
+        self.bars.push((step.key.clone(), bar));
     }
 
-    fn update(&mut self, board: &Board, node_id: &str) {
-        let Some(node) = board.node(node_id) else {
-            return;
-        };
-        match self.bars.iter().find(|(id, _)| id == node_id) {
-            Some((_, bar)) => style_for(bar, node),
-            None => {
-                self.add(node);
+    fn update(&mut self, steps: &[StepState]) {
+        for step in steps {
+            match self.bars.iter().find(|(key, _)| *key == step.key) {
+                Some((_, bar)) => style_for(bar, step),
+                None => self.add(step),
             }
         }
     }
 
-    fn println(&self, line: &str) {
-        self.progress.println(line.dimmed().to_string()).ok();
-    }
-
-    fn finish(self, board: &Board) {
-        for (id, bar) in &self.bars {
-            if let Some(node) = board.node(id) {
+    fn finish(self, steps: &[StepState]) {
+        for (key, bar) in &self.bars {
+            if let Some(step) = steps.iter().find(|s| s.key == *key) {
                 bar.set_style(still_style());
-                bar.finish_with_message(node_line(node, "•"));
+                bar.finish_with_message(step_line(step));
             }
         }
     }
 }
 
-/// Running nodes spin; everything else is a still line.
-fn style_for(bar: &ProgressBar, node: &NodeState) {
-    if node.phase == Phase::Running {
+/// Running steps spin; everything else is a still line.
+fn style_for(bar: &ProgressBar, step: &StepState) {
+    if step.phase == StepPhase::Running {
         bar.set_style(running_style());
-        bar.set_message(node_line(node, "").trim_start().to_string());
+        let line = step_line(step);
+        bar.set_message(
+            line.trim_start_matches(StepPhase::Running.symbol())
+                .trim_start()
+                .to_string(),
+        );
         bar.enable_steady_tick(Duration::from_millis(80));
     } else {
         bar.disable_steady_tick();
         bar.set_style(still_style());
-        bar.set_message(node_line(node, ""));
+        bar.set_message(step_line(step));
         bar.tick();
     }
 }
@@ -703,252 +685,467 @@ fn running_style() -> ProgressStyle {
         .tick_chars("⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏ ")
 }
 
+pub async fn runs(rt: &Runtime, action: &FlowRunsAction) -> Result<()> {
+    match action {
+        FlowRunsAction::List {
+            flow,
+            status,
+            after,
+        } => list(rt, *flow, *status, after.as_deref()).await,
+        FlowRunsAction::Show { flow, run, watch } => {
+            if *watch {
+                follow(rt, *flow, run).await
+            } else {
+                show(rt, *flow, run).await
+            }
+        }
+        FlowRunsAction::Cancel { flow, run, yes } => {
+            confirm(*yes, &format!("Cancel run {run} of flow {flow}?"))?;
+            let cancelled =
+                flow_api::send(rt, Method::POST, &run_path(*flow, run, "/cancel"), None).await?;
+            let message = match cancelled["status"].as_str() {
+                Some("cancelled") => format!("run {run} cancelled"),
+                _ => format!("run {run} is stopping; its running step ends at the next check"),
+            };
+            flow_api::done(rt, &message, cancelled)
+        }
+        FlowRunsAction::Rerun {
+            flow,
+            run,
+            from_step,
+            detach,
+            yes,
+        } => rerun(rt, *flow, run, from_step.as_deref(), *detach, *yes).await,
+    }
+}
+
+fn status_word(status: FlowRunStatus) -> &'static str {
+    match status {
+        FlowRunStatus::Queued => "queued",
+        FlowRunStatus::Running => "running",
+        FlowRunStatus::Waiting => "waiting",
+        FlowRunStatus::Succeeded => "succeeded",
+        FlowRunStatus::Failed => "failed",
+        FlowRunStatus::Cancelled => "cancelled",
+        FlowRunStatus::Retried => "retried",
+    }
+}
+
+/// Runs per page unless --limit says otherwise; the provider takes 1-500.
+const RUNS_PAGE: usize = 50;
+const RUNS_PAGE_MAX: usize = 500;
+
+async fn list(
+    rt: &Runtime,
+    flow: i64,
+    status: Option<FlowRunStatus>,
+    after: Option<&str>,
+) -> Result<()> {
+    let limit = flow_api::page_size(rt, RUNS_PAGE, RUNS_PAGE_MAX)?;
+    let mut query = vec![("limit".to_string(), limit.to_string())];
+    if let Some(status) = status {
+        query.push(("status".to_string(), status_word(status).to_string()));
+    }
+    if let Some(after) = after {
+        let last = read_run(rt, flow, after).await?;
+        let created = last["createdAt"]
+            .as_str()
+            .context("the flow service returned no createdAt for that run")?;
+        query.push(("beforeCreatedAt".to_string(), created.to_string()));
+        query.push(("beforeRunId".to_string(), after.to_string()));
+    }
+    let listed = flow_api::get(rt, &flow_path(flow, "/runs"), &query).await?;
+    if rt.format != OutputFormat::Table {
+        return rt.show(listed).await;
+    }
+    let items = listed["items"].as_array().cloned().unwrap_or_default();
+    if items.is_empty() {
+        output::info(&format!(
+            "no runs · start one: gz flows run {flow} (or --test for the draft)"
+        ));
+    } else {
+        rt.show_columns(&listed, RUN_COLUMNS)?;
+    }
+    if let Some(counts) = counts_line(&listed["counts"]) {
+        output::info(&counts);
+    }
+    if items.len() == limit {
+        if let Some(last) = items.last().and_then(|run| run["runId"].as_str()) {
+            output::info(&format!("more: gz flows runs list {flow} --after {last}"));
+        }
+    }
+    Ok(())
+}
+
+/// `12 succeeded · 1 failed · 2 retried`: the flow's real runs per status.
+fn counts_line(counts: &Value) -> Option<String> {
+    const ORDER: [&str; 7] = [
+        "queued",
+        "running",
+        "waiting",
+        "succeeded",
+        "failed",
+        "cancelled",
+        "retried",
+    ];
+    let counts = counts.as_object()?;
+    let parts: Vec<String> = ORDER
+        .iter()
+        .filter_map(|status| {
+            let count = counts.get(*status)?.as_u64().filter(|n| *n > 0)?;
+            Some(format!("{count} {status}"))
+        })
+        .collect();
+    (!parts.is_empty()).then(|| format!("real runs: {}", parts.join(" · ")))
+}
+
+async fn show(rt: &Runtime, flow: i64, run_id: &str) -> Result<()> {
+    let run = read_run(rt, flow, run_id).await?;
+    if rt.format != OutputFormat::Table {
+        return rt.show(run).await;
+    }
+    let definition = definition_of(rt, flow, &run).await?;
+    let mut heading = format!(
+        "run {run_id} · {}",
+        run["status"].as_str().unwrap_or("unknown")
+    );
+    if run["isTest"].as_bool() == Some(true) {
+        heading.push_str(" · test of the draft");
+    } else if let Some(version) = run["version"].as_i64() {
+        heading.push_str(&format!(" · version {version}"));
+    }
+    if let Some(spent) = spend_text(&run) {
+        heading.push_str(&format!(" · {spent}"));
+    }
+    println!("{}", heading.bold());
+    if let Some(error) = run["error"].as_str() {
+        output::warn(error);
+    }
+    let rows: Vec<Value> = board(&definition, &run).iter().map(step_row).collect();
+    flow_api::table(rt, rows, STEP_COLUMNS)?;
+    let stale = stale_steps(&run);
+    if !stale.is_empty() {
+        output::warn(&format!(
+            "changed in the draft since this test: {} · test the rest: gz flows run {flow} --test --continue-from {run_id}",
+            stale.join(", ")
+        ));
+    }
+    for wait in open_approvals(&run) {
+        output::info(&waiting_text(flow, run_id, &wait));
+    }
+    Ok(())
+}
+
+const STEP_COLUMNS: &[&str] = &[
+    "step", "title", "kind", "status", "attempt", "duration", "cost", "note", "error",
+];
+
+fn step_row(step: &StepState) -> Value {
+    let status = match step.phase {
+        StepPhase::Pending => "pending",
+        StepPhase::Running => "running",
+        StepPhase::Waiting => "waiting",
+        StepPhase::Succeeded => "succeeded",
+        StepPhase::Failed => "failed",
+        StepPhase::Skipped => "skipped",
+        StepPhase::Cancelled => "cancelled",
+    };
+    json!({
+        "step": step.key,
+        "title": step.title,
+        "kind": step.kind,
+        "status": status,
+        "attempt": (step.attempt > 0).then_some(step.attempt),
+        "duration": step.duration_ms.map(format_duration),
+        "cost": step.cost_usd.and_then(|cost| money(&json!(cost))),
+        "note": step.note,
+        "error": step.error,
+    })
+}
+
+/// `spent $1.20 of a $25.00 cap`, from the run's own cap and its tree's spend.
+fn spend_text(run: &Value) -> Option<String> {
+    let spent = money(&run["spentUsd"]);
+    match (money(&run["spendCapUsd"]), spent) {
+        (Some(cap), Some(spent)) => Some(format!("spent {spent} of a {cap} cap")),
+        (None, Some(spent)) if run["spentUsd"].as_f64().unwrap_or(0.0) > 0.0 => {
+            Some(format!("spent {spent}"))
+        }
+        _ => None,
+    }
+}
+
+fn stale_steps(run: &Value) -> Vec<String> {
+    run["staleSteps"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .map(str::to_string)
+        .collect()
+}
+
+async fn rerun(
+    rt: &Runtime,
+    flow: i64,
+    run_id: &str,
+    from_step: Option<&str>,
+    detach: bool,
+    yes: bool,
+) -> Result<()> {
+    let original = read_run(rt, flow, run_id).await?;
+    if original["isTest"].as_bool() != Some(true) {
+        let from = from_step.map_or_else(String::new, |step| format!(" from step {step}"));
+        confirm(
+            yes,
+            &format!("Rerun run {run_id} of flow {flow}{from}? Its steps act for real again"),
+        )?;
+    }
+    let body = match from_step {
+        Some(step) => json!({"fromStep": step}),
+        None => json!({}),
+    };
+    let started = flow_api::send(
+        rt,
+        Method::POST,
+        &run_path(flow, run_id, "/rerun"),
+        Some(body),
+    )
+    .await?;
+    let new_run = started["runId"]
+        .as_str()
+        .context("the flow service returned no runId")?
+        .to_string();
+    if detach {
+        return print_detached(rt, flow, &new_run, started);
+    }
+    if rt.format == OutputFormat::Table && !rt.quiet {
+        eprintln!(
+            "{}",
+            format!("● flow {flow} · rerun {new_run} of {run_id}").bold()
+        );
+    }
+    follow(rt, flow, &new_run).await
+}
+
+pub async fn waits(rt: &Runtime, action: &FlowWaitsAction) -> Result<()> {
+    match action {
+        FlowWaitsAction::List { flow, run } => list_waits(rt, *flow, run).await,
+        FlowWaitsAction::Decide {
+            flow,
+            run,
+            wait,
+            approve,
+            reject: _,
+            comment,
+        } => {
+            let (decision, next) = if *approve {
+                ("approved", "the run goes on")
+            } else {
+                ("rejected", "the step leaves through its fail port")
+            };
+            let decided = decide(rt, *flow, run, *wait, decision, comment.as_deref()).await?;
+            flow_api::done(
+                rt,
+                &format!(
+                    "wait {wait} {decision}; {next} · gz flows runs show {flow} {run} --watch"
+                ),
+                decided,
+            )
+        }
+        FlowWaitsAction::Remind { flow, run, wait } => remind(rt, *flow, run, *wait).await,
+    }
+}
+
+async fn list_waits(rt: &Runtime, flow: i64, run_id: &str) -> Result<()> {
+    let run = read_run(rt, flow, run_id).await?;
+    if rt.format != OutputFormat::Table {
+        return rt.show(json!({"items": run["waits"]})).await;
+    }
+    let step_of = |wait: &Value| {
+        run["steps"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .find(|step| step["stepRunId"] == wait["stepRunId"])
+            .and_then(|step| step["stepKey"].as_str())
+            .map(str::to_string)
+    };
+    let rows: Vec<Value> = run["waits"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|wait| {
+            json!({
+                "waitId": wait["waitId"],
+                "step": step_of(wait),
+                "kind": wait["kind"],
+                "status": wait["status"],
+                "approvers": approvers(wait).join(", "),
+                "dueAt": wait["dueAt"],
+                "decidedBy": wait["decidedBy"],
+                "comment": wait["comment"],
+                "remindedAt": wait["remindedAt"],
+            })
+        })
+        .collect();
+    if rows.is_empty() {
+        output::info(&format!("run {run_id} has no waits"));
+        return Ok(());
+    }
+    flow_api::table(
+        rt,
+        rows,
+        &[
+            "waitId",
+            "step",
+            "kind",
+            "status",
+            "approvers",
+            "dueAt",
+            "decidedBy",
+            "comment",
+            "remindedAt",
+        ],
+    )
+}
+
+async fn remind(rt: &Runtime, flow: i64, run_id: &str, wait: i64) -> Result<()> {
+    let path = run_path(flow, run_id, &format!("/waits/{wait}/remind"));
+    let answer = flow_api::send(rt, Method::POST, &path, None).await?;
+    if rt.format != OutputFormat::Table {
+        return rt.show(answer).await;
+    }
+    let reminded: Vec<&str> = answer["reminded"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .collect();
+    output::success(&format!("reminded {}", reminded.join(", ")));
+    for missed in answer["notReminded"].as_array().into_iter().flatten() {
+        output::warn(&format!(
+            "not reminded: {}: {}",
+            missed["approver"].as_str().unwrap_or("?"),
+            missed["reason"].as_str().unwrap_or_default()
+        ));
+    }
+    if let Some(next) = answer["nextReminderAt"].as_str() {
+        output::info(&format!("the next reminder can go at {next}"));
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use serde_json::json;
 
-    fn event(kind: &str, data: Value) -> Event {
-        Event {
-            id: Some("1".into()),
-            event: Some(kind.into()),
-            data: data.to_string(),
-        }
-    }
-
-    fn feed(board: &mut Board, kind: &str, mut data: Value) -> FlowEvent {
-        data["type"] = json!(kind);
-        let parsed = FlowEvent::parse(&event(kind, data));
-        board.apply(&parsed);
-        parsed
-    }
-
-    fn flow() -> Board {
-        Board::for_flow(&json!({"nodes": [
-            {"id": "extract", "type": "agent.invoke", "title": "Extract invoices"},
-            {"id": "review", "type": "agent.team", "title": "Review team"},
-            {"id": "approve", "type": "people.approval", "title": "Finance sign-off"},
-            {"id": "post", "type": "platform.action"},
-        ]}))
+    fn definition() -> Value {
+        json!({"steps": [
+            {"id": "start", "kind": "manual_trigger", "title": "Start"},
+            {"id": "ok", "kind": "approval", "title": "Sign-off"},
+            {"id": "load", "kind": "etl_job", "title": "Load"},
+        ]})
     }
 
     #[test]
-    fn graph_run_moves_nodes_through_their_phases() {
-        let mut board = flow();
-        assert_eq!(node_line(&board.nodes[3], "⠋"), "○ post");
-        feed(
-            &mut board,
-            "orchestration.node.started",
-            json!({"nodeId": "extract", "attempt": 1}),
-        );
-        feed(
-            &mut board,
-            "orchestration.node.tool",
-            json!({"nodeId": "extract", "toolName": "run_sql", "status": "started"}),
-        );
+    fn the_board_follows_the_definition_with_each_steps_latest_attempt() {
+        let run = json!({
+            "steps": [
+                {"stepRunId": 1, "stepKey": "start", "stepKind": "manual_trigger", "attempt": 1, "status": "succeeded",
+                 "startedAt": "2026-12-09T10:00:00Z", "finishedAt": "2026-12-09T10:00:01.500Z", "test": {"status": "ran"}},
+                {"stepRunId": 2, "stepKey": "load", "attempt": 1, "status": "failed", "error": "boom"},
+                {"stepRunId": 3, "stepKey": "load", "attempt": 2, "status": "succeeded", "costUsd": 0.021},
+                {"stepRunId": 4, "stepKey": "ok", "attempt": 1, "status": "waiting"},
+            ],
+            "waits": [{"waitId": 9, "stepRunId": 4, "kind": "approval", "status": "open", "approvers": ["ada", "group:Finance"]}],
+        });
+        let steps = board(&definition(), &run);
+        assert_eq!(step_line(&steps[0]), "✓ Start  1.5s");
         assert_eq!(
-            node_line(&board.nodes[0], "⠋"),
-            "⠋ Extract invoices · run_sql"
+            step_line(&steps[1]),
+            "◷ Sign-off · waiting for approval by ada, group:Finance (wait 9)"
         );
-        feed(
-            &mut board,
-            "orchestration.node.completed",
-            json!({"nodeId": "extract", "durationMs": 12300, "totalCostUsd": "0.002100"}),
-        );
-        assert_eq!(
-            node_line(&board.nodes[0], ""),
-            "✓ Extract invoices  12.3s · $0.0021"
-        );
-        feed(
-            &mut board,
-            "orchestration.node.skipped",
-            json!({"nodeId": "post", "reason": "edge not taken"}),
-        );
-        assert_eq!(node_line(&board.nodes[3], ""), "– post");
-    }
-
-    #[test]
-    fn failures_retry_then_fail_with_the_message() {
-        let mut board = flow();
-        feed(
-            &mut board,
-            "orchestration.node.started",
-            json!({"nodeId": "extract"}),
-        );
-        let retry = feed(
-            &mut board,
-            "orchestration.node.failed",
-            json!({"nodeId": "extract", "error": {"code": "Timeout", "message": "took too long"}, "willRetry": true}),
-        );
-        assert_eq!(board.nodes[0].phase, Phase::Running);
-        assert_eq!(
-            log_line(&board, &retry).as_deref(),
-            Some("↻ Extract invoices failed, retrying: took too long")
-        );
-        feed(
-            &mut board,
-            "orchestration.node.failed",
-            json!({"nodeId": "extract", "error": {"code": "Timeout"}, "willRetry": false}),
-        );
-        assert_eq!(
-            node_line(&board.nodes[0], ""),
-            "✗ Extract invoices · Timeout"
+        assert_eq!(step_line(&steps[2]), "✓ Load  attempt 2 · $0.0210");
+        assert!(
+            steps[2].error.is_none(),
+            "the passed attempt carries no error"
         );
     }
 
     #[test]
-    fn team_members_and_handoffs_show_on_the_team_node() {
-        let mut board = flow();
-        feed(
-            &mut board,
-            "orchestration.node.started",
-            json!({"nodeId": "review", "executionId": "t1"}),
-        );
-        let call = feed(
-            &mut board,
-            "orchestration.member_call",
-            json!({"memberKey": "billing", "task": "Check invoice 42\nwith detail"}),
-        );
-        assert_eq!(node_line(&board.nodes[1], "⠋"), "⠋ Review team · billing");
+    fn pending_and_test_steps_say_so() {
+        let run = json!({"steps": [
+            {"stepRunId": 1, "stepKey": "start", "attempt": 1, "status": "succeeded", "test": {"status": "pinned"}},
+            {"stepRunId": 2, "stepKey": "extra", "stepKind": "wait", "attempt": 1, "status": "skipped",
+             "test": {"status": "notRunInTest"}},
+        ]});
+        let steps = board(&definition(), &run);
+        assert_eq!(step_line(&steps[0]), "✓ Start · pinned output used");
+        assert_eq!(step_line(&steps[1]), "○ Sign-off");
         assert_eq!(
-            log_line(&board, &call).as_deref(),
-            Some("  ⎿  asks billing: Check invoice 42")
+            steps[3].key, "extra",
+            "steps outside the definition come last"
         );
-        let handoff = feed(
-            &mut board,
-            "orchestration.handoff",
-            json!({"fromMember": "billing", "toMember": "refunds", "message": "needs a refund"}),
-        );
-        assert_eq!(
-            log_line(&board, &handoff).as_deref(),
-            Some("⇢ billing → refunds (needs a refund)")
-        );
-        assert_eq!(board.nodes[1].member.as_deref(), Some("refunds"));
-        // A member's own execution finishing or failing leaves the team running.
-        feed(
-            &mut board,
-            "orchestration.node.started",
-            json!({"nodeId": "review", "executionId": "m1", "memberKey": "refunds"}),
-        );
-        feed(
-            &mut board,
-            "orchestration.node.completed",
-            json!({"nodeId": "review", "executionId": "m1", "durationMs": 10}),
-        );
-        assert_eq!(board.nodes[1].phase, Phase::Running);
-        feed(
-            &mut board,
-            "orchestration.node.failed",
-            json!({"nodeId": "review", "executionId": "m1", "error": {"message": "x"}}),
-        );
-        assert_eq!(board.nodes[1].phase, Phase::Running);
-        feed(
-            &mut board,
-            "orchestration.node.completed",
-            json!({"nodeId": "review", "executionId": "t1", "durationMs": 4000}),
-        );
-        assert_eq!(board.nodes[1].phase, Phase::Done(Finish::Completed));
+        assert_eq!(step_line(&steps[3]), "– extra · not run in a test");
     }
 
     #[test]
-    fn interrupts_pause_their_nodes_and_terminal_events_finish() {
-        let mut board = flow();
-        feed(
-            &mut board,
-            "orchestration.node.started",
-            json!({"nodeId": "approve"}),
-        );
-        let paused = feed(
-            &mut board,
-            "orchestration.interrupted",
-            json!({"interrupts": [
-                {"id": "orc:1:approval", "name": "orchestration_approval", "nodeId": "approve", "title": "Finance sign-off"}
-            ]}),
-        );
-        assert!(matches!(paused, FlowEvent::Interrupted(ref list) if list.len() == 1));
+    fn a_failed_step_shows_its_error() {
+        let run = json!({"steps": [{"stepRunId": 1, "stepKey": "load", "attempt": 1, "status": "failed", "error": "no compute"}]});
         assert_eq!(
-            node_line(&board.nodes[2], ""),
-            "⏸ Finance sign-off · waiting for approval"
-        );
-        let done = FlowEvent::parse(&event(
-            "completed",
-            json!({"type": "completed", "runId": "r", "result": {"text": "ok"}}),
-        ));
-        assert_eq!(
-            done,
-            FlowEvent::Finished {
-                status: "completed".into(),
-                result: Some(json!({"text": "ok"})),
-                error: None
-            }
-        );
-        let failed = FlowEvent::parse(&event(
-            "failed",
-            json!({"type": "failed", "error": "Budget", "message": "over budget"}),
-        ));
-        assert_eq!(
-            failed,
-            FlowEvent::Finished {
-                status: "failed".into(),
-                result: None,
-                error: Some("over budget".into())
-            }
+            step_line(&board(&definition(), &run)[2]),
+            "✗ Load · no compute"
         );
     }
 
     #[test]
-    fn engine_steps_outside_the_definition_are_added() {
-        let mut board = flow();
-        feed(
-            &mut board,
-            "orchestration.node.started",
-            json!({"nodeId": "$synthesize"}),
-        );
-        assert_eq!(board.nodes.last().unwrap().title, "synthesize");
-    }
-
-    #[test]
-    fn waiting_steps_and_totals() {
-        let mut board = flow();
-        feed(
-            &mut board,
-            "orchestration.node.waiting",
-            json!({"nodeId": "post", "wakeAt": "2026-11-07T12:00:00Z"}),
+    fn timer_and_work_waits_read_plainly() {
+        assert_eq!(
+            wait_note(&json!({"kind": "timer", "dueAt": "2026-12-09T10:00:00Z"})),
+            "waiting until 2026-12-09T10:00:00Z"
         );
         assert_eq!(
-            node_line(&board.nodes[3], "⠋"),
-            "◷ post · until 2026-11-07T12:00:00Z"
+            wait_note(&json!({"kind": "files"})),
+            "waiting for the feed's next batch"
         );
-        feed(
-            &mut board,
-            "orchestration.totals",
-            json!({"inputTokens": 1200, "outputTokens": 30, "totalCostUsd": "0.01"}),
-        );
-        assert_eq!(board.totals, Some((1200, 30, Some(0.01))));
     }
 
     #[test]
-    fn unknown_events_and_done() {
+    fn parameters_parse_json_values_over_a_file() {
+        let path = std::env::temp_dir().join(format!("gz-flow-params-{}.json", std::process::id()));
+        std::fs::write(&path, r#"{"region": "EU", "limit": 5}"#).unwrap();
+        let params = run_parameters(
+            &["region=APAC".into(), "dry=true".into(), "tags=[1,2]".into()],
+            Some(&format!("@{}", path.display())),
+        )
+        .unwrap();
         assert_eq!(
-            FlowEvent::parse(&event(
-                "orchestration.edge",
-                json!({"type": "orchestration.edge"})
-            )),
-            FlowEvent::Other
+            Value::Object(params),
+            json!({"region": "APAC", "limit": 5, "dry": true, "tags": [1, 2]})
         );
-        let done = Event {
-            id: None,
-            event: Some("done".into()),
-            data: "[DONE]".into(),
-        };
-        assert_eq!(FlowEvent::parse(&done), FlowEvent::Done);
+        assert!(run_parameters(&["oops".into()], None).is_err());
+        std::fs::remove_file(path).ok();
     }
 
     #[test]
-    fn formats_durations_and_counts() {
-        assert_eq!(format_duration(450), "450ms");
-        assert_eq!(format_duration(61_000), "1m 1s");
-        assert_eq!(compact(1_250_000), "1.2M");
-        assert_eq!(compact(999), "999");
+    fn counts_and_spend_read_as_sentences() {
+        assert_eq!(
+            counts_line(&json!({"queued": 0, "succeeded": 12, "failed": 1, "retried": 2})).unwrap(),
+            "real runs: 12 succeeded · 1 failed · 2 retried"
+        );
+        assert!(counts_line(&json!({"queued": 0})).is_none());
+        assert_eq!(
+            spend_text(&json!({"spendCapUsd": 25.0, "spentUsd": 1.2})).unwrap(),
+            "spent $1.20 of a $25.00 cap"
+        );
+        assert!(spend_text(&json!({"spendCapUsd": null, "spentUsd": 0.0})).is_none());
+    }
+
+    #[test]
+    fn durations_read_at_a_glance() {
+        assert_eq!(format_duration(900), "900ms");
+        assert_eq!(format_duration(12_300), "12.3s");
+        assert_eq!(format_duration(125_000), "2m 5s");
     }
 }

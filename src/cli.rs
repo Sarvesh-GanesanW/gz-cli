@@ -183,11 +183,8 @@ pub enum Command {
     Sync(SyncArgs),
     #[command(about = "Your account's AI usage: tokens, cost, and budget")]
     Usage(UsageArgs),
-    // Hidden: `/v1/flows` is not on the deployed agent builder yet, and teams
-    // are what ships. Kept because which model wins is still undecided.
     #[command(
-        hide = true,
-        about = "Flow Builder flows: define in YAML, validate, submit, run live"
+        about = "Flow Builder: flows, drafts, versions, runs, triggers, backfills, file feeds"
     )]
     Flows(FlowsArgs),
     #[command(about = "What gz may do without asking: saved local rules and chat approvals")]
@@ -691,120 +688,785 @@ pub struct FlowsArgs {
 
 #[derive(Subcommand, Debug)]
 pub enum FlowsAction {
-    #[command(about = "List flows you can see")]
+    #[command(about = "List the flows you may see, with their last run and next firing")]
     List {
-        #[arg(long, help = "Only flows in this DE/ML project")]
-        project: Option<i64>,
-        #[arg(long, help = "Match names and descriptions")]
-        search: Option<String>,
-        #[arg(long, help = "Approval status, e.g. approved or pending")]
-        status: Option<String>,
+        #[arg(
+            long,
+            value_name = "PROJECT",
+            help = "Only flows of this DE/ML project (repeatable)"
+        )]
+        project: Vec<i64>,
+        #[arg(
+            long,
+            help = "Add the home view: trigger kinds, next run, recent runs, what needs you"
+        )]
+        summary: bool,
     },
-    #[command(about = "Show a flow's draft definition")]
-    Get { id: String },
-    #[command(about = "Step and trigger types a flow can use")]
-    NodeTypes,
-    #[command(about = "Write a commented example flow to start from")]
+    #[command(about = "One flow: its settings, draft revision and the draft's problems")]
+    Get { flow: i64 },
+    #[command(
+        about = "Create a flow, empty or from a draft file or a template",
+        after_help = "Examples:\n  gz flows create --project 3 --name nightly-load\n  \
+                      gz flows create --project 3 --name review -f flow.yaml\n  \
+                      gz flows create --project 3 --name orders --template etl_then_email\n\
+                      Templates: gz flows templates · a draft to start from: gz flows init"
+    )]
+    Create {
+        #[arg(long, help = "DE/ML project id or name the flow belongs to")]
+        project: i64,
+        #[arg(long, help = "Flow name (1-100 characters)")]
+        name: String,
+        #[arg(long)]
+        description: Option<String>,
+        #[arg(
+            short,
+            long,
+            value_name = "FILE",
+            help = "Start from this draft (.yaml, .yml or .json)"
+        )]
+        file: Option<String>,
+        #[arg(
+            long,
+            value_name = "TEMPLATE",
+            conflicts_with = "file",
+            help = "Start from a template's draft (ids: gz flows templates)"
+        )]
+        template: Option<String>,
+    },
+    #[command(about = "Change a flow's name, description, owner, pause or run limit")]
+    Update {
+        flow: i64,
+        #[arg(long)]
+        name: Option<String>,
+        #[arg(long)]
+        description: Option<String>,
+        #[arg(long, help = "Hand the flow to this user (needs All on it)")]
+        owner: Option<String>,
+        #[arg(
+            long,
+            value_name = "N",
+            value_parser = clap::value_parser!(u32).range(1..=50),
+            help = "Runs of this flow that may be active at once (1-50)"
+        )]
+        max_active_runs: Option<u32>,
+    },
+    #[command(about = "Pause a flow: its triggers stop starting runs")]
+    Pause { flow: i64 },
+    #[command(about = "Resume a paused flow's triggers")]
+    Resume { flow: i64 },
+    #[command(about = "Delete a flow with its versions, triggers and run history")]
+    Delete {
+        flow: i64,
+        #[arg(long, short = 'y', help = "Don't ask for confirmation")]
+        yes: bool,
+    },
+    #[command(about = "Write a commented draft file to start a flow from")]
     Init {
         #[arg(default_value = "flow.yaml")]
+        path: String,
+        #[arg(
+            long,
+            help = "Write this template's draft instead (gz flows templates)"
+        )]
+        template: Option<String>,
+        #[arg(long, help = "Overwrite the file if it exists")]
+        force: bool,
+    },
+    #[command(about = "Templates a new flow can start from")]
+    Templates,
+    #[command(
+        about = "Every step kind with its ports and settings, or one kind in full",
+        after_help = crate::cmd::flows::STEP_KINDS_HELP
+    )]
+    StepKinds {
+        #[arg(help = "A kind, e.g. repeat_until, for its settings and what it still needs")]
+        kind: Option<String>,
+    },
+    #[command(
+        about = "A flow's draft: pull, push, edit, validate, and test pins",
+        after_help = crate::cmd::flows::DRAFT_HELP
+    )]
+    Draft {
+        #[command(subcommand)]
+        action: FlowDraftAction,
+    },
+    #[command(about = "Published versions: list, show, publish the draft, choose the live one")]
+    Versions {
+        #[command(subcommand)]
+        action: FlowVersionsAction,
+    },
+    #[command(
+        about = "Run the live version now, or test the draft, and follow it step by step",
+        after_help = "Examples:\n  gz flows run 12 --param region=EU\n  \
+                      gz flows run 12 --test --stop-after load\n  \
+                      gz flows run 12 --test --continue-from <run> --input-from last-run\n\
+                      A test runs the saved draft; steps that change things outside are \
+                      not run unless named in --allow-real-run."
+    )]
+    Run(FlowRunArgs),
+    #[command(about = "A flow's runs: list, show (live), cancel, rerun")]
+    Runs {
+        #[command(subcommand)]
+        action: FlowRunsAction,
+    },
+    #[command(about = "Waits of a run: list them, answer an approval, remind its approvers")]
+    Waits {
+        #[command(subcommand)]
+        action: FlowWaitsAction,
+    },
+    #[command(about = "Schedules, webhooks, file-feed and table triggers")]
+    Triggers {
+        #[command(subcommand)]
+        action: FlowTriggersAction,
+    },
+    #[command(about = "Run a flow for past dates: list, create, cancel")]
+    Backfills {
+        #[command(subcommand)]
+        action: FlowBackfillsAction,
+    },
+    #[command(about = "What one run costs, live version against the draft, step by step")]
+    Cost {
+        flow: i64,
+        #[arg(
+            short,
+            long,
+            value_name = "FILE",
+            help = "Price this draft file instead of the saved draft"
+        )]
+        file: Option<String>,
+    },
+    #[command(about = "Verified senders an email or approval step of the flow may send from")]
+    MailSenders { flow: i64 },
+    #[command(about = "Whether you are a Groundzero Flows connection's service account")]
+    ServiceAccount,
+    #[command(about = "File feeds: watch a folder and load new files into a lakehouse table")]
+    Feeds {
+        #[command(subcommand)]
+        action: FileFeedsAction,
+    },
+}
+
+#[derive(Subcommand, Debug)]
+pub enum FlowDraftAction {
+    #[command(about = "Write a flow's draft to a YAML file (or stdout with -f -)")]
+    Pull {
+        flow: i64,
+        #[arg(
+            short,
+            long,
+            value_name = "FILE",
+            help = "Where to write it (default flow-<id>.yaml; - for stdout)"
+        )]
+        file: Option<String>,
+        #[arg(long, help = "Overwrite the file if it exists")]
+        force: bool,
+    },
+    #[command(about = "Save a draft file as the flow's draft")]
+    Push {
+        flow: i64,
+        #[arg(short, long, value_name = "FILE")]
+        file: String,
+        #[arg(
+            long,
+            value_name = "N",
+            help = "The draft revision you started from (read from a pulled file's header)"
+        )]
+        revision: Option<i64>,
+        #[arg(
+            long,
+            conflicts_with = "revision",
+            help = "Save over whatever is saved now, even if someone saved since you pulled"
+        )]
+        force: bool,
+    },
+    #[command(about = "Edit the draft in $VISUAL/$EDITOR, check it, and save it")]
+    Edit { flow: i64 },
+    #[command(about = "List a draft's problems: a saved flow's, or a file's without saving it")]
+    Validate {
+        #[arg(
+            required_unless_present = "file",
+            help = "A flow whose saved draft to check"
+        )]
+        flow: Option<i64>,
+        #[arg(
+            short,
+            long,
+            value_name = "FILE",
+            conflicts_with = "flow",
+            help = "A draft file to check"
+        )]
+        file: Option<String>,
+    },
+    #[command(about = "Keep a step's output from a run where it passed, for later draft tests")]
+    Pin {
+        flow: i64,
+        #[arg(help = "The step's id")]
+        step: String,
+        #[arg(long, value_name = "RUN", help = "The run whose output to keep")]
+        from_run: String,
+    },
+    #[command(about = "Drop a step's pinned test output")]
+    Unpin {
+        flow: i64,
+        #[arg(help = "The step's id")]
+        step: String,
+    },
+}
+
+#[derive(Subcommand, Debug)]
+pub enum FlowVersionsAction {
+    #[command(about = "Published versions, newest first")]
+    List { flow: i64 },
+    #[command(about = "One version's definition (-o yaml for the whole document)")]
+    Show { flow: i64, version: i64 },
+    #[command(about = "Publish the saved draft as the next version and make it live")]
+    Publish {
+        flow: i64,
+        #[arg(long, help = "What changed, shown in the version list")]
+        note: Option<String>,
+        #[arg(long, short = 'y', help = "Don't ask for confirmation")]
+        yes: bool,
+    },
+    #[command(about = "Make another published version the one triggers run (roll back)")]
+    SetLive {
+        flow: i64,
+        version: i64,
+        #[arg(long, short = 'y', help = "Don't ask for confirmation")]
+        yes: bool,
+    },
+}
+
+#[derive(Args, Debug)]
+pub struct FlowRunArgs {
+    pub flow: i64,
+    #[arg(
+        long = "param",
+        value_name = "NAME=VALUE",
+        help = "Run parameter over the flow's default (repeatable; values may be JSON)"
+    )]
+    pub params: Vec<String>,
+    #[arg(
+        long = "params",
+        value_name = "JSON|@FILE",
+        help = "Run parameters as a JSON object"
+    )]
+    pub params_file: Option<String>,
+    #[arg(
+        long,
+        help = "Test the saved draft instead of running the live version"
+    )]
+    pub test: bool,
+    #[arg(
+        long,
+        value_name = "STEP",
+        requires = "test",
+        help = "Test: run nothing after this step"
+    )]
+    pub stop_after: Option<String>,
+    #[arg(
+        long,
+        value_name = "RUN",
+        requires = "test",
+        help = "Test: reuse the passed steps of this earlier test (\"test the rest\")"
+    )]
+    pub continue_from: Option<String>,
+    #[arg(
+        long,
+        value_enum,
+        requires = "test",
+        help = "Test: take the input of the flow's newest real run, or the parameters given"
+    )]
+    pub input_from: Option<FlowTestInput>,
+    #[arg(
+        long,
+        value_name = "STEP",
+        requires = "test",
+        help = "Test: run this step for real, as a real run would (repeatable)"
+    )]
+    pub allow_real_run: Vec<String>,
+    #[arg(long, help = "Start the run and print its id without following it")]
+    pub detach: bool,
+    #[arg(
+        long,
+        short = 'y',
+        help = "Don't ask before a real run (one that may change things outside)"
+    )]
+    pub yes: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum FlowTestInput {
+    /// The parameters and trigger of the flow's newest real run
+    LastRun,
+    /// The parameters given here (and the flow's defaults)
+    Given,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum FlowRunStatus {
+    Queued,
+    Running,
+    Waiting,
+    Succeeded,
+    Failed,
+    Cancelled,
+    /// Runs that rerun another run
+    Retried,
+}
+
+#[derive(Subcommand, Debug)]
+pub enum FlowRunsAction {
+    #[command(
+        about = "Runs newest first, with counts per status (--limit per page, default 50, at most 500)"
+    )]
+    List {
+        flow: i64,
+        #[arg(long, value_enum, help = "Only runs with this status")]
+        status: Option<FlowRunStatus>,
+        #[arg(
+            long,
+            value_name = "RUN",
+            help = "The next page: runs older than this run (the last one listed)"
+        )]
+        after: Option<String>,
+    },
+    #[command(about = "One run step by step: status, time, cost, waits and errors")]
+    Show {
+        flow: i64,
+        run: String,
+        #[arg(long, short = 'w', help = "Keep following it until it ends")]
+        watch: bool,
+    },
+    #[command(about = "Cancel a run: at once when queued or waiting, else shortly")]
+    Cancel {
+        flow: i64,
+        run: String,
+        #[arg(long, short = 'y', help = "Don't ask for confirmation")]
+        yes: bool,
+    },
+    #[command(about = "Run a finished run again, whole or from one of its failed steps")]
+    Rerun {
+        flow: i64,
+        run: String,
+        #[arg(
+            long,
+            value_name = "STEP",
+            help = "Start again from this failed step, keeping what ran before it"
+        )]
+        from_step: Option<String>,
+        #[arg(long, help = "Start the rerun and print its id without following it")]
+        detach: bool,
+        #[arg(long, short = 'y', help = "Don't ask before rerunning a real run")]
+        yes: bool,
+    },
+}
+
+#[derive(Subcommand, Debug)]
+pub enum FlowWaitsAction {
+    #[command(about = "A run's waits: approvals, timers and the work it waits on")]
+    List { flow: i64, run: String },
+    #[command(about = "Approve or reject an approval you are an approver of")]
+    Decide {
+        flow: i64,
+        run: String,
+        wait: i64,
+        #[arg(long, conflicts_with = "reject", required_unless_present = "reject")]
+        approve: bool,
+        #[arg(long)]
+        reject: bool,
+        #[arg(long, help = "Note kept with the decision (at most 2000 characters)")]
+        comment: Option<String>,
+    },
+    #[command(about = "Email an open approval's approvers again (at most once in 15 minutes)")]
+    Remind { flow: i64, run: String, wait: i64 },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum FlowTriggerKind {
+    /// Run on a cron schedule
+    Schedule,
+    /// Run when a URL is called with the trigger's token
+    Webhook,
+    /// Run when a file feed finishes a batch
+    FileFeed,
+    /// Run when a lakehouse table changes
+    TableChange,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum FlowCatchUp {
+    /// Run only the latest missed date
+    LatestOnly,
+    /// Run every missed date
+    EveryMissed,
+}
+
+/// A trigger's settings, as flags; which apply depends on its kind.
+#[derive(Args, Debug)]
+pub struct FlowTriggerSettings {
+    #[arg(
+        long,
+        value_name = "CRON",
+        help = "Schedule: five-field cron, e.g. \"0 2 * * *\""
+    )]
+    pub cron: Option<String>,
+    #[arg(
+        long,
+        value_name = "ZONE",
+        help = "Schedule: IANA time zone, e.g. Europe/London"
+    )]
+    pub time_zone: Option<String>,
+    #[arg(
+        long,
+        value_enum,
+        help = "Schedule: what to run for dates missed while down"
+    )]
+    pub catch_up: Option<FlowCatchUp>,
+    #[arg(
+        long,
+        value_name = "FEED",
+        help = "File feed: the feed whose batches start runs"
+    )]
+    pub feed: Option<i64>,
+    #[arg(
+        long,
+        value_name = "STATUS",
+        value_parser = ["loaded", "failed"],
+        help = "File feed: batch outcomes that start a run (repeatable; default loaded)"
+    )]
+    pub status: Vec<String>,
+    #[arg(
+        long,
+        value_name = "WAREHOUSE.DATABASE.TABLE",
+        help = "Table change: the lakehouse table to watch"
+    )]
+    pub table: Option<String>,
+    #[arg(
+        long,
+        value_name = "OPERATION",
+        value_parser = ["append", "overwrite", "delete", "replace"],
+        help = "Table change: snapshot operations that start a run (repeatable; default append, overwrite, delete)"
+    )]
+    pub operation: Vec<String>,
+}
+
+#[derive(Subcommand, Debug)]
+pub enum FlowTriggersAction {
+    #[command(about = "A flow's triggers with their next and last firing")]
+    List { flow: i64 },
+    #[command(
+        about = "Add a trigger; a webhook's token is shown once",
+        after_help = "Examples:\n  gz flows triggers add 12 --kind schedule --name nightly --cron \"0 2 * * *\" --time-zone Europe/London\n  \
+                      gz flows triggers add 12 --kind webhook --name from-crm --out crm.token\n  \
+                      gz flows triggers add 12 --kind file-feed --name on-orders --feed 4 --status loaded --status failed\n  \
+                      gz flows triggers add 12 --kind table-change --name on-sales --table Lakehouse.sales.orders\n\
+                      A switched-on trigger needs the live version to run as a Groundzero Flows connection."
+    )]
+    Add {
+        flow: i64,
+        #[arg(long, value_enum)]
+        kind: FlowTriggerKind,
+        #[arg(long, help = "Trigger name (1-100 characters)")]
+        name: String,
+        #[arg(long, help = "Add it switched off")]
+        disabled: bool,
+        #[command(flatten)]
+        settings: FlowTriggerSettings,
+        #[command(flatten)]
+        secret: SecretOutArgs,
+    },
+    #[command(about = "Change a trigger's name, settings, or switch it on or off")]
+    Update {
+        flow: i64,
+        trigger: i64,
+        #[arg(long)]
+        name: Option<String>,
+        #[arg(long, conflicts_with = "disable", help = "Switch it on")]
+        enable: bool,
+        #[arg(long, help = "Switch it off")]
+        disable: bool,
+        #[command(flatten)]
+        settings: FlowTriggerSettings,
+    },
+    #[command(about = "Give a webhook a new token, shown once; the old one stops working")]
+    RotateToken {
+        flow: i64,
+        trigger: i64,
+        #[arg(long, short = 'y', help = "Don't ask for confirmation")]
+        yes: bool,
+        #[command(flatten)]
+        secret: SecretOutArgs,
+    },
+    #[command(about = "Delete a trigger; its runs keep their history")]
+    Delete {
+        flow: i64,
+        trigger: i64,
+        #[arg(long, short = 'y', help = "Don't ask for confirmation")]
+        yes: bool,
+    },
+    #[command(
+        about = "Call a webhook as an outside system would, starting a real run",
+        after_help = "The token is read from a file (or - for stdin), never from the command line."
+    )]
+    Fire {
+        #[arg(
+            long,
+            value_name = "FILE",
+            help = "File holding the webhook's token (- for stdin)"
+        )]
+        token_file: String,
+        #[arg(
+            long,
+            value_name = "JSON|@FILE",
+            help = "JSON object the run gets as trigger.body (at most 256 KB)"
+        )]
+        data: Option<String>,
+        #[arg(long, short = 'y', help = "Don't ask for confirmation")]
+        yes: bool,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum FlowBackfillOrder {
+    OldestFirst,
+    NewestFirst,
+}
+
+#[derive(Subcommand, Debug)]
+pub enum FlowBackfillsAction {
+    #[command(about = "Backfills newest first, with their runs counted by state")]
+    List { flow: i64 },
+    #[command(
+        about = "Run the flow for a schedule's past dates in a range, or for listed dates",
+        after_help = "Examples:\n  gz flows backfills create 12 --trigger 3 --from 2026-11-01T00:00:00Z --to 2026-11-08T00:00:00Z\n  \
+                      gz flows backfills create 12 --from 2026-11-01T00:00:00Z --to 2026-11-02T00:00:00Z \\\n      \
+                      --date 2026-11-01T02:00:00Z --date 2026-11-02T02:00:00Z --max-at-once 2\n\
+                      Times need a UTC offset. The version run needs a Run as connection."
+    )]
+    Create {
+        flow: i64,
+        #[arg(
+            long,
+            value_name = "TIME",
+            help = "Range start, e.g. 2026-11-01T00:00:00Z"
+        )]
+        from: String,
+        #[arg(long, value_name = "TIME", help = "Range end")]
+        to: String,
+        #[arg(
+            long,
+            value_name = "TRIGGER",
+            help = "The schedule whose firings in the range to run"
+        )]
+        trigger: Option<i64>,
+        #[arg(
+            long,
+            value_name = "TIME",
+            help = "A logical date to run (repeatable; instead of a schedule)"
+        )]
+        date: Vec<String>,
+        #[arg(long, help = "The version to run (default: the live one)")]
+        version: Option<i64>,
+        #[arg(long, value_enum, help = "Order of the dates (default oldest-first)")]
+        order: Option<FlowBackfillOrder>,
+        #[arg(
+            long,
+            value_name = "N",
+            value_parser = clap::value_parser!(u32).range(1..=10),
+            help = "Dates running at once (1-10, default 1)"
+        )]
+        max_at_once: Option<u32>,
+        #[arg(long, short = 'y', help = "Don't ask for confirmation")]
+        yes: bool,
+    },
+    #[command(about = "Stop a backfill: no more dates start and its runs are cancelled")]
+    Cancel {
+        flow: i64,
+        backfill: i64,
+        #[arg(long, short = 'y', help = "Don't ask for confirmation")]
+        yes: bool,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum FeedFileState {
+    Pending,
+    Loading,
+    Loaded,
+    Skipped,
+    Failed,
+}
+
+#[derive(Subcommand, Debug)]
+pub enum FileFeedsAction {
+    #[command(about = "Feeds you may see, with status, waiting files and arrival")]
+    List {
+        #[arg(
+            long,
+            value_name = "PROJECT",
+            help = "Only feeds of this project (repeatable)"
+        )]
+        project: Vec<i64>,
+    },
+    #[command(about = "One feed: every setting, its loader job and the flows it starts")]
+    Get { feed: i64 },
+    #[command(about = "Write a commented feed file to create a feed from")]
+    Init {
+        #[arg(default_value = "feed.yaml")]
         path: String,
         #[arg(long, help = "Overwrite the file if it exists")]
         force: bool,
     },
-    #[command(about = "Create a flow from a YAML or JSON file")]
+    #[command(about = "Create a feed (and its loader ETL job) from a YAML or JSON file")]
     Create {
-        #[arg(short, long, help = "Flow definition (.yaml, .yml, or .json)")]
+        #[arg(short, long, value_name = "FILE")]
         file: String,
+    },
+    #[command(about = "Change a feed's settings: a file of the fields to change, or flags")]
+    Update {
+        feed: i64,
+        #[arg(
+            short,
+            long,
+            value_name = "FILE",
+            help = "YAML or JSON object of the fields to change"
+        )]
+        file: Option<String>,
+        #[arg(long)]
+        name: Option<String>,
+        #[arg(long, help = "Hand the feed to this user (needs All on it)")]
+        owner: Option<String>,
         #[arg(
             long,
-            help = "DE/ML project id or name (overrides projectId in the file)"
+            value_name = "PATTERN",
+            help = "File names to load, e.g. orders_*.csv"
         )]
-        project: Option<i64>,
+        file_pattern: Option<String>,
+        #[arg(
+            long,
+            value_name = "SECONDS",
+            value_parser = clap::value_parser!(u32).range(60..=86400),
+            help = "How often to look for new files (60-86400)"
+        )]
+        load_every: Option<u32>,
     },
-    #[command(about = "Replace a flow's draft from a YAML or JSON file")]
-    Update {
-        id: String,
-        #[arg(short, long)]
-        file: String,
-    },
-    #[command(about = "Delete a flow and its job")]
+    #[command(about = "Delete a feed with its file ledger and loader job")]
     Delete {
-        id: String,
+        feed: i64,
+        #[arg(long, help = "Keep the loader ETL job")]
+        keep_loader_job: bool,
         #[arg(long, short = 'y', help = "Don't ask for confirmation")]
         yes: bool,
     },
-    #[command(about = "Check a flow (by id) or a local file and list every problem")]
-    Validate {
-        #[arg(help = "Flow id, or a .yaml/.json file to check before creating it")]
-        target: String,
-    },
-    #[command(about = "Submitted versions and their approval decisions")]
-    Versions { id: String },
-    #[command(about = "Submit the current draft for approval")]
-    Submit {
-        id: String,
-        #[arg(long, help = "Note for the reviewer")]
-        comment: Option<String>,
-    },
-    #[command(about = "Approve (default) or reject a submitted version")]
-    Decide {
-        id: String,
-        #[arg(help = "Approval id (from `gz flows versions`)")]
-        approval: i64,
-        #[arg(long, help = "Reject instead of approve")]
-        reject: bool,
-        #[arg(long, help = "Reason; required when rejecting")]
-        comment: Option<String>,
-    },
-    #[command(about = "Run a flow and follow it live; approval steps ask here")]
-    Run {
-        id: String,
-        #[arg(
-            long = "param",
-            value_name = "NAME=VALUE",
-            help = "Run parameter (repeatable; values may be JSON)"
-        )]
-        params: Vec<String>,
-        #[arg(
-            long = "params",
-            value_name = "JSON|@FILE",
-            help = "All parameters as a JSON object"
-        )]
-        params_file: Option<String>,
-        #[arg(long, help = "Run the latest draft instead of the approved version")]
-        latest: bool,
-        #[arg(long, help = "Start the run and print its id without following it")]
-        background: bool,
-    },
-    #[command(about = "Answer a paused run's approvals and continue it")]
-    Resume {
-        id: String,
-        run: String,
+    #[command(about = "Stop looking for files; a loading batch still finishes")]
+    Pause { feed: i64 },
+    #[command(about = "Look for files again now, also after a stop on a bad file")]
+    Resume { feed: i64 },
+    #[command(about = "Batches newest first (--limit per page, default 50, at most 500)")]
+    Batches {
+        feed: i64,
         #[arg(
             long,
-            value_name = "INTERRUPT_ID",
-            help = "Approve this pending approval (repeatable)"
+            value_name = "BATCH",
+            help = "The next page: batches before this one"
         )]
-        approve: Vec<String>,
+        before: Option<i64>,
         #[arg(
             long,
-            value_name = "INTERRUPT_ID",
-            help = "Reject this pending approval (repeatable)"
+            value_name = "TIME",
+            help = "Only batches with a file that arrived from this time"
         )]
-        reject: Vec<String>,
-        #[arg(long, help = "Note sent with rejections")]
-        comment: Option<String>,
-        #[arg(long, help = "Don't follow the continued run")]
-        background: bool,
+        from: Option<String>,
+        #[arg(long, value_name = "TIME", help = "…and before this time")]
+        to: Option<String>,
     },
-    #[command(about = "A flow's runs")]
-    Runs { id: String },
-    #[command(about = "One run: each step's status, time, tokens, and cost")]
-    Show { id: String, run: String },
-    #[command(about = "Cancel a running or paused run")]
-    Cancel { id: String, run: String },
-    #[command(about = "A flow's triggers and schedules")]
-    Triggers { id: String },
+    #[command(
+        about = "The file ledger in arrival order, with counts per state (--limit per page, default 100, at most 1000)"
+    )]
+    Files {
+        feed: i64,
+        #[arg(long, value_enum)]
+        state: Option<FeedFileState>,
+        #[arg(long, value_name = "BATCH")]
+        batch: Option<i64>,
+        #[arg(long, help = "Names containing this text (case ignored)")]
+        search: Option<String>,
+        #[arg(long, value_name = "TIME", help = "Arrived from this time")]
+        from: Option<String>,
+        #[arg(long, value_name = "TIME", help = "Arrived before this time")]
+        to: Option<String>,
+        #[arg(
+            long,
+            value_name = "FILE_ID",
+            help = "The next page: files after this one"
+        )]
+        after: Option<i64>,
+    },
+    #[command(about = "Load failed or skipped files again in the next batch")]
+    Replay {
+        feed: i64,
+        #[arg(
+            long = "file-id",
+            value_name = "FILE_ID",
+            required_unless_present = "batch",
+            conflicts_with = "batch",
+            help = "A file to load again (repeatable)"
+        )]
+        file_ids: Vec<i64>,
+        #[arg(
+            long,
+            value_name = "BATCH",
+            help = "Every failed or skipped file of this batch"
+        )]
+        batch: Option<i64>,
+        #[arg(long, short = 'y', help = "Don't ask for confirmation")]
+        yes: bool,
+    },
+    #[command(about = "The feed's numbers and files per hour")]
+    Health {
+        feed: i64,
+        #[arg(
+            long,
+            default_value_t = 24,
+            value_parser = clap::value_parser!(u32).range(1..=336),
+            help = "Hours to chart (1-336)"
+        )]
+        hours: u32,
+    },
+    #[command(about = "List a folder as you see it, marking files a pattern matches")]
+    Preview {
+        #[arg(long, help = "Storage connection (S3, Azure Blob or GCS)")]
+        connection: String,
+        #[arg(long, default_value = "")]
+        folder: String,
+        #[arg(
+            long,
+            default_value = "*",
+            help = "File names to match, e.g. orders_*.csv"
+        )]
+        pattern: String,
+        #[arg(long, help = "Also list every folder below it")]
+        subfolders: bool,
+        #[arg(
+            long,
+            help = "The feed being changed (needs Edit on it instead of Add)"
+        )]
+        feed: Option<i64>,
+    },
+    #[command(about = "Monthly cost of a feed per \"load every\" window")]
+    Cost {
+        #[arg(
+            long,
+            value_name = "SECONDS",
+            value_parser = clap::value_parser!(u32).range(60..=86400),
+            help = "Also price this \"load every\" window (60-86400 seconds)"
+        )]
+        window: Option<u32>,
+        #[arg(long, help = "Files a day to assume (default: the feed's last 7 days)")]
+        files_per_day: Option<f64>,
+        #[arg(long, help = "The feed to estimate")]
+        feed: Option<i64>,
+    },
 }
 
 #[derive(Args, Debug)]
@@ -3660,6 +4322,8 @@ usage is charged."
         #[command(subcommand)]
         action: ClientTokensAction,
     },
+    #[command(about = "Flows whose live version or draft has a step that uses this agent")]
+    Flows { id: String },
 }
 
 // ---------- chat ----------
@@ -4860,6 +5524,15 @@ pub enum SchedulesAction {
     Email {
         #[command(subcommand)]
         action: ScheduleEmailAction,
+    },
+    #[command(about = "Flow schedules, as the Scheduler page lists them beside job schedules")]
+    Flows {
+        #[arg(
+            long,
+            value_name = "PROJECT",
+            help = "Only flows of this project (repeatable)"
+        )]
+        project: Vec<i64>,
     },
 }
 

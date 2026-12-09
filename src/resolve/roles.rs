@@ -91,6 +91,12 @@ const ROLES: &[(&str, &str, Role)] = &[
     ("sync", "project", Role::Id(Project)),
     ("flows list", "project", Role::Id(Project)),
     ("flows create", "project", Role::Id(Project)),
+    ("flows feeds list", "project", Role::Id(Project)),
+    ("schedules flows", "project", Role::Id(Project)),
+    // flows and file feeds
+    ("flows *", "flow", Role::Id(Flow)),
+    ("flows feeds *", "feed", Role::Id(FileFeed)),
+    ("flows triggers *", "feed", Role::Id(FileFeed)),
     ("open", "project", Role::Id(Project)),
     ("impact", "project", Role::Id(Project)),
     ("quality check", "project", Role::Id(Project)),
@@ -301,6 +307,16 @@ mod tests {
             "run",
             "offset",
             "snapshot",
+            // A flow's draft revision, and things numbered within one flow
+            // or feed: its triggers, backfills, waits, batches and files.
+            "revision",
+            "trigger",
+            "backfill",
+            "wait",
+            "batch",
+            "before",
+            "after",
+            "file_ids",
             // A lineage asset: the lineage API looks assets up by id only.
             "asset",
             // A git registry row (`gz admin git-repos remove`): removed by the id that `gz admin git-repos list` shows; its name is only a display label.
